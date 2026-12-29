@@ -1,0 +1,132 @@
+-- One crate's docs at one version as a text file (pure): a header line, then
+-- one tab-separated line per item, tabs, newlines and backslashes escaped.
+-- The file is named by crate and version, so every project that locks the
+-- same version shares it, and nothing in it ever goes stale.
+
+import crate::extract::Doc
+import crate::lock::Pkg
+
+pub const FORMAT : &str = "vdocs-store 1"
+
+-- A crate at one version and its items.
+@derive Debug Clone PartialEq Eq
+pub data Crate
+  pub name    String
+  pub version String
+  pub docs    (Vec Doc)
+
+-- Where a crate's docs are stored under `cache`.
+pub file_of : &str -> &Pkg -> String
+file_of cache p = "{cache}/{p.name}@{p.version}.tsv"
+
+pub escaped : &str -> String
+escaped text =
+  mut out = String::with_capacity (text.len ())
+  mut it = text.chars ()
+  loop
+    Some c = it.next () else break
+    | c == '\\' = out.push_str "\\\\"
+    | c == '\t' = out.push_str "\\t"
+    | c == '\n' = out.push_str "\\n"
+    | c == '\r' = ()
+    | _         = out.push c
+  out
+
+pub unescaped : &str -> String
+unescaped text =
+  mut out = String::with_capacity (text.len ())
+  mut it = text.chars ()
+  loop
+    Some c = it.next () else break
+    | c != '\\' = out.push c
+    | _         =
+      next = it.next ()
+      | next is Some 't' = out.push '\t'
+      | next is Some 'n' = out.push '\n'
+      | next is Some other = out.push other
+      | _ = ()
+  out
+
+flag : bool -> &'static str
+flag b =
+  | b = "1"
+  | _ = "0"
+
+pub encoded : &Crate -> String
+encoded c =
+  mut out = "{FORMAT}\t{c.name}\t{c.version}\n"
+  mut it = c.docs.iter ()
+  loop
+    Some d = it.next () else break
+    out.push_str (&"{d.kind}\t{escaped (&d.path)}\t{escaped (&d.file)}\t{d.line}\t{flag d.shown}\t{escaped (&d.sig)}\t{escaped (&d.doc)}\n")
+  out
+
+doc_of : &str -> Option Doc
+doc_of line =
+  f = (line.split '\t').collect () : Vec (&str)
+  | f.len () != 7 = None
+  | _ = Some (Doc {
+    kind = f[0].to_string (),
+    path = unescaped f[1],
+    file = unescaped f[2],
+    line = (f[3].parse ()).unwrap_or 0,
+    shown = f[4] == "1",
+    sig = unescaped f[5],
+    doc = unescaped f[6],
+  })
+
+-- The crate a stored file holds, if it is one this version of vdocs wrote
+-- for `p`.
+pub decoded : &Pkg -> &str -> Option Crate
+decoded p text =
+  mut lines = text.lines ()
+  header = lines.next ()?
+  | header != "{FORMAT}\t{p.name}\t{p.version}" = None
+  | _ =
+    docs = (lines.filter_map doc_of).collect () : Vec Doc
+    Some (Crate {
+      name = p.name.clone (),
+      version = p.version.clone (),
+      docs,
+    })
+
+test "a crate survives the round trip, escapes included"
+  d = Doc {
+    path = "k::f".to_string (),
+    kind = "fn".to_string (),
+    sig = "pub fn f(\n    a: u8,\n)".to_string (),
+    doc = "Tab\there, a \\ backslash.\r\n\n```\nlet x = 1;\n```".to_string (),
+    file = "src/lib.rs".to_string (),
+    line = 7,
+    shown = false,
+  }
+  p = Pkg {
+    name = "k".to_string (),
+    version = "1.0.0".to_string (),
+  }
+  c = Crate {
+    name = "k".to_string (),
+    version = "1.0.0".to_string (),
+    docs = [d.clone ()].to_vec (),
+  }
+  text = encoded (&c)
+  assert_eq! \-> text.lines ().count () \-> 2
+  back = (decoded (&p) (&text)).expect "decodes"
+  assert_eq! \-> back.docs[0].doc \-> "Tab\there, a \\ backslash.\n\n```\nlet x = 1;\n```"
+  assert_eq! \-> back.docs[0].sig \-> d.sig
+  assert_eq! \-> back.docs[0].line \-> 7
+  assert! \-> !back.docs[0].shown
+  assert_eq! \-> file_of "/c" (&p) \-> "/c/k@1.0.0.tsv"
+
+test "another format, crate or version is not read; a broken line is skipped"
+  p = Pkg {
+    name = "k".to_string (),
+    version = "1.0.0".to_string (),
+  }
+  assert_eq! \-> decoded (&p) "vdocs-store 0\tk\t1.0.0\n" \-> None
+  assert_eq! \-> decoded (&p) "vdocs-store 1\tk\t1.0.1\n" \-> None
+  assert_eq! \-> decoded (&p) "" \-> None
+  some = (decoded (&p) "vdocs-store 1\tk\t1.0.0\nfn\tk::f\n").expect "decodes"
+  assert! \-> some.docs.is_empty ()
+  assert_eq! \-> unescaped "a\\" \-> "a"
+  assert_eq! \-> unescaped "\\q" \-> "q"

@@ -1,0 +1,444 @@
+-- One Rust source file to what it documents (pure): the public items with
+-- their doc comments, printed signatures and lines, the `pub use` re-exports,
+-- and the modules declared `pub`. Parsed with syn; signatures printed with
+-- prettyplease, bodies and attributes left out.
+--
+-- Item macros whose body parses as items (tokio's `cfg_rt! { … }` and the
+-- like) are read as if the body stood there. A file syn cannot parse yields
+-- nothing but the flag.
+
+import syn::{Attribute, Fields, ImplItem, Item, Signature, TraitItem, Type, UseTree, Visibility}
+
+@derive Debug Clone PartialEq Eq
+pub data Doc
+  pub path String
+  pub kind String
+  pub sig  String
+  pub doc  String
+  pub file String
+  pub line usize
+  -- Whether `path` is where users reach it (false: only its defining path was found).
+  pub shown bool
+
+-- `pub use` in module `at`: `target` (an absolute path, the module for a glob)
+-- seen there as `name` (`*` for a glob).
+@derive Debug Clone PartialEq Eq
+pub data Export
+  pub at     String
+  pub target String
+  pub name   String
+
+@derive Debug Clone PartialEq Eq Default
+pub data Facts
+  pub items   (Vec Doc)
+  pub exports (Vec Export)
+  pub mods    (Vec String)
+  pub failed  usize
+
+-- Where a file sits in its crate: `src/lib.rs` is the root, `src/a/mod.rs`
+-- and `src/a.rs` are `a`. None for what is not part of the library
+-- (`main.rs`, `bin/`, build scripts).
+pub module_of : &str -> &str -> Option String
+module_of krate rel =
+  inner = (rel.strip_prefix "src/")?
+  stem  = (inner.strip_suffix ".rs")?
+  parts = (stem.split '/').collect () : Vec (&str)
+  last  = parts[parts.len () - 1]
+  | inner == "main.rs" || inner.starts_with "bin/" = None
+  | inner == "lib.rs"                              = Some $ krate.to_string ()
+  | _                                              =
+    kept = (parts[0 .. parts.len () - 1]).to_vec ()
+    mut segs = [krate].to_vec ()
+    segs.extend kept
+    | last != "mod" && last != "lib" = segs.push last
+    Some $ segs.join "::"
+
+pub is_pub : &Visibility -> bool
+is_pub vis = matches!(vis, Visibility::Public(_))
+
+-- A `#[doc(hidden)]` item is not part of the documented surface.
+hidden : &[Attribute] -> bool
+hidden attrs = attrs.iter ().any (\a -> a.path ().is_ident "doc" && matches!(&a.meta, syn::Meta::List(l) if l.tokens.to_string().contains("hidden")))
+
+doc_line : &Attribute -> Option String
+doc_line a =
+  | !(a.path ().is_ident "doc") = None
+  | &a.meta is syn::Meta::NameValue nv =
+    | &nv.value is syn::Expr::Lit l =
+      | &l.lit is syn::Lit::Str s =
+        text = s.value ()
+        Some (((text.strip_prefix ' ').unwrap_or (&text)).to_string ())
+      | _ = None
+    | _ = None
+  | _ = None
+
+-- The doc comment: `///` lines and `#[doc = "…"]`, joined, trimmed.
+pub doc_of : &[Attribute] -> String
+doc_of attrs =
+  lines = (attrs.iter ().filter_map doc_line).collect () : Vec String
+  ((lines.join "\n").trim ()).to_string ()
+
+line_of : proc_macro2::Span -> usize
+line_of span = span.start ().line
+
+-- One item, printed as a file of one item, trimmed.
+printed : Item -> String
+printed item =
+  file = syn::File {
+    shebang = None,
+    attrs = Vec::new (),
+    items = [item].to_vec (),
+  }
+  ((prettyplease::unparse (&file)).trim ()).to_string ()
+
+empty_block : syn::Block
+empty_block = syn::Block {
+  brace_token = Default::default (),
+  stmts = Vec::new (),
+}
+
+-- A function's signature as written, without its body.
+pub fn_sig : &Visibility -> &Signature -> String
+fn_sig vis sig =
+  f = syn::ItemFn {
+    attrs = Vec::new (),
+    vis = vis.clone (),
+    sig = sig.clone (),
+    block = Box::new $ empty_block (),
+  }
+  text = printed (Item::Fn f)
+  (((text.strip_suffix "{{}}").unwrap_or (&text)).trim_end ()).to_string ()
+
+-- A type as written.
+pub type_text : &Type -> String
+type_text ty =
+  alias = syn::ItemType {
+    attrs = Vec::new (),
+    vis = Visibility::Inherited,
+    type_token = Default::default (),
+    ident = syn::Ident::new "T" (proc_macro2::Span::call_site ()),
+    generics = Default::default (),
+    eq_token = Default::default (),
+    ty = Box::new $ ty.clone (),
+    semi_token = Default::default (),
+  }
+  text = printed (Item::Type alias)
+  inner = (text.strip_prefix "type T = ").unwrap_or (&text)
+  (((inner.strip_suffix ';').unwrap_or inner).trim ()).to_string ()
+
+-- The fields a struct shows: public named fields, every tuple field; no attributes.
+shown_fields : &Fields -> Fields
+shown_fields fields =
+  mut out = fields.clone ()
+  | &mut out is Fields::Named named =
+    kept = ((named.named.iter ()).filter (\f -> is_pub (&f.vis))).cloned ().map stripped_field
+    named.named := kept.collect ()
+  | &mut out is Fields::Unnamed unnamed =
+    kept = (unnamed.unnamed.iter ()).cloned ().map stripped_field
+    unnamed.unnamed := kept.collect ()
+  | _ = ()
+  out
+
+stripped_field : syn::Field -> syn::Field
+stripped_field f =
+  mut g = f
+  g.attrs := Vec::new ()
+  g
+
+-- What a variant looks like: `V`, `V(T, U)`, `V { a: T }`.
+variant_sig : &syn::Variant -> String
+variant_sig v =
+  name = v.ident.to_string ()
+  | &v.fields is Fields::Named n =
+    parts = ((n.named.iter ()).map (\f -> "{(f.ident.as_ref ()).map_or (String::new ()) (\i -> i.to_string ())}: {type_text (&f.ty)}")).collect () : Vec String
+    "{name} {{ {parts.join ", "} }}"
+  | &v.fields is Fields::Unnamed u =
+    parts = ((u.unnamed.iter ()).map (\f -> type_text (&f.ty))).collect () : Vec String
+    "{name}({parts.join ", "})"
+  | _ = name
+
+-- The name of the type an inherent `impl` is for.
+self_name : &Type -> Option String
+self_name ty =
+  | ty is Type::Path p = (p.path.segments.last ()).map (\s -> s.ident.to_string ())
+  | _ = None
+
+-- What one file holds, as module `module` of crate `krate`, from `text`.
+pub facts_of : &str -> &str -> &str -> &str -> Facts
+facts_of krate here file text =
+  mut acc = Facts::default ()
+  | syn::parse_file text is Ok f = items_into (&mut acc) krate here file (&f.items)
+  | _ = acc.failed := 1
+  acc
+
+items_into : &mut Facts -> &str -> &str -> &str -> &[Item] -> ()
+items_into acc krate here file items =
+  mut it = items.iter ()
+  loop
+    Some item = it.next () else break
+    item_into acc krate here file item
+  ()
+
+push : &mut Facts -> &str -> &str -> &str -> String -> String -> &str -> usize -> ()
+push acc here name kind sig doc file line =
+  acc.items.push (Doc {
+    path = "{here}::{name}",
+    kind = kind.to_string (),
+    sig,
+    doc,
+    file = file.to_string (),
+    line,
+    shown = true,
+  })
+  ()
+
+item_into : &mut Facts -> &str -> &str -> &str -> &Item -> ()
+item_into acc krate here file item =
+  | item is Item::Fn f =
+    | is_pub (&f.vis) && !(hidden (&f.attrs)) = push acc here (&f.sig.ident.to_string ()) "fn" (fn_sig (&f.vis) (&f.sig)) (doc_of (&f.attrs)) file (line_of (f.sig.ident.span ()))
+  | item is Item::Struct s =
+    | is_pub (&s.vis) && !(hidden (&s.attrs)) =
+      mut shown = s.clone ()
+      shown.attrs := Vec::new ()
+      shown.fields := shown_fields (&s.fields)
+      name = s.ident.to_string ()
+      push acc here (&name) "struct" (printed (Item::Struct shown)) (doc_of (&s.attrs)) file (line_of (s.ident.span ()))
+      fields_into acc "{here}::{name}" file (&s.fields)
+  | item is Item::Union u =
+    | is_pub (&u.vis) && !(hidden (&u.attrs)) =
+      mut shown = u.clone ()
+      shown.attrs := Vec::new ()
+      push acc here (&u.ident.to_string ()) "union" (printed (Item::Union shown)) (doc_of (&u.attrs)) file (line_of (u.ident.span ()))
+  | item is Item::Enum e =
+    | is_pub (&e.vis) && !(hidden (&e.attrs)) =
+      mut shown = e.clone ()
+      shown.attrs := Vec::new ()
+      mut vs = shown.variants.iter_mut ()
+      loop
+        Some v = vs.next () else break
+        v.attrs := Vec::new ()
+      name = e.ident.to_string ()
+      push acc here (&name) "enum" (printed (Item::Enum shown)) (doc_of (&e.attrs)) file (line_of (e.ident.span ()))
+      variants_into acc "{here}::{name}" file e
+  | item is Item::Trait t =
+    | is_pub (&t.vis) && !(hidden (&t.attrs)) =
+      mut shown = t.clone ()
+      shown.attrs := Vec::new ()
+      mut ts = shown.items.iter_mut ()
+      loop
+        Some ti = ts.next () else break
+        bare_trait_item ti
+      name = t.ident.to_string ()
+      push acc here (&name) "trait" (printed (Item::Trait shown)) (doc_of (&t.attrs)) file (line_of (t.ident.span ()))
+      trait_items_into acc "{here}::{name}" file t
+  | item is Item::Type t =
+    | is_pub (&t.vis) && !(hidden (&t.attrs)) =
+      mut shown = t.clone ()
+      shown.attrs := Vec::new ()
+      push acc here (&t.ident.to_string ()) "type" (printed (Item::Type shown)) (doc_of (&t.attrs)) file (line_of (t.ident.span ()))
+  | item is Item::Const c =
+    | is_pub (&c.vis) && !(hidden (&c.attrs)) =
+      mut shown = c.clone ()
+      shown.attrs := Vec::new ()
+      push acc here (&c.ident.to_string ()) "const" (printed (Item::Const shown)) (doc_of (&c.attrs)) file (line_of (c.ident.span ()))
+  | item is Item::Static s =
+    | is_pub (&s.vis) && !(hidden (&s.attrs)) =
+      mut shown = s.clone ()
+      shown.attrs := Vec::new ()
+      push acc here (&s.ident.to_string ()) "static" (printed (Item::Static shown)) (doc_of (&s.attrs)) file (line_of (s.ident.span ()))
+  | item is Item::Mod m =
+    name = m.ident.to_string ()
+    | is_pub (&m.vis) = acc.mods.push "{here}::{name}"
+
+    | &m.content is Some content = items_into acc krate (&"{here}::{name}") file (&content.1)
+  | item is Item::Use u =
+    | is_pub (&u.vis) = uses_into acc krate here (Vec::new ()) (&u.tree)
+  | item is Item::Impl i =
+    | i.trait_.is_none () = impl_into acc here file i
+  | item is Item::Macro m = macro_into acc krate here file m
+  | _ = ()
+  ()
+
+fields_into : &mut Facts -> String -> &str -> &Fields -> ()
+fields_into acc owner file fields =
+  | fields is Fields::Named named =
+    mut it = named.named.iter ()
+    loop
+      Some f = it.next () else break
+      | is_pub (&f.vis) && f.ident.is_some () && !(hidden (&f.attrs)) =
+        name = (f.ident.as_ref ()).map_or (String::new ()) (\i -> i.to_string ())
+        push acc (&owner) (&name) "field" "{name}: {type_text (&f.ty)}" (doc_of (&f.attrs)) file (line_of ((f.ident.as_ref ()).map_or (proc_macro2::Span::call_site ()) (\i -> i.span ())))
+  ()
+
+variants_into : &mut Facts -> String -> &str -> &syn::ItemEnum -> ()
+variants_into acc owner file e =
+  mut it = e.variants.iter ()
+  loop
+    Some v = it.next () else break
+    | !(hidden (&v.attrs)) = push acc (&owner) (&v.ident.to_string ()) "variant" (variant_sig v) (doc_of (&v.attrs)) file (line_of (v.ident.span ()))
+  ()
+
+-- A trait item without attributes or default body, as it shows in the trait.
+bare_trait_item : &mut TraitItem -> ()
+bare_trait_item ti =
+  | ti is TraitItem::Fn f =
+    f.attrs := Vec::new ()
+    f.default := None
+    f.semi_token := Some (Default::default ())
+  | ti is TraitItem::Type t = t.attrs := Vec::new ()
+  | ti is TraitItem::Const c = c.attrs := Vec::new ()
+  | _ = ()
+  ()
+
+trait_items_into : &mut Facts -> String -> &str -> &syn::ItemTrait -> ()
+trait_items_into acc owner file t =
+  mut it = t.items.iter ()
+  loop
+    Some ti = it.next () else break
+    | ti is TraitItem::Fn f =
+      | !(hidden (&f.attrs)) = push acc (&owner) (&f.sig.ident.to_string ()) "method" (fn_sig (&Visibility::Inherited) (&f.sig)) (doc_of (&f.attrs)) file (line_of (f.sig.ident.span ()))
+    | ti is TraitItem::Type ty =
+      | !(hidden (&ty.attrs)) = push acc (&owner) (&ty.ident.to_string ()) "type" "type {ty.ident}" (doc_of (&ty.attrs)) file (line_of (ty.ident.span ()))
+    | ti is TraitItem::Const c =
+      | !(hidden (&c.attrs)) = push acc (&owner) (&c.ident.to_string ()) "const" "const {c.ident}: {type_text (&c.ty)}" (doc_of (&c.attrs)) file (line_of (c.ident.span ()))
+    | _ = ()
+  ()
+
+impl_into : &mut Facts -> &str -> &str -> &syn::ItemImpl -> ()
+impl_into acc here file i =
+  | self_name (&i.self_ty) is Some ty =
+    owner = "{here}::{ty}"
+    mut it = i.items.iter ()
+    loop
+      Some ii = it.next () else break
+      | ii is ImplItem::Fn f =
+        | is_pub (&f.vis) && !(hidden (&f.attrs)) = push acc (&owner) (&f.sig.ident.to_string ()) "method" (fn_sig (&f.vis) (&f.sig)) (doc_of (&f.attrs)) file (line_of (f.sig.ident.span ()))
+      | ii is ImplItem::Const c =
+        | is_pub (&c.vis) && !(hidden (&c.attrs)) = push acc (&owner) (&c.ident.to_string ()) "const" "const {c.ident}: {type_text (&c.ty)}" (doc_of (&c.attrs)) file (line_of (c.ident.span ()))
+      | _ = ()
+  ()
+
+-- `macro_rules!` with `#[macro_export]` lives at the crate root; any other
+-- item macro is read through when its body parses as items.
+macro_into : &mut Facts -> &str -> &str -> &str -> &syn::ItemMacro -> ()
+macro_into acc krate here file m =
+  | m.mac.path.is_ident "macro_rules" =
+    exported = m.attrs.iter ().any (\a -> a.path ().is_ident "macro_export")
+    | &m.ident is Some name =
+      | exported && !(hidden (&m.attrs)) = push acc krate (&name.to_string ()) "macro" "macro_rules! {name}" (doc_of (&m.attrs)) file (line_of (name.span ()))
+  | _ =
+    parsed = syn::parse2 (m.mac.tokens.clone ()) : syn::Result syn::File
+    | parsed is Ok inner = items_into acc krate here file (&inner.items)
+  ()
+
+-- An absolute path for the segments of a `use` in `module`.
+pub resolved : &str -> &str -> &[String] -> String
+resolved krate here segs =
+  mut base = ((here.split "::").map (\s -> s.to_string ())).collect () : Vec String
+  mut rest = segs.to_vec ()
+  | rest.first ().is_some_and (\s -> s == "crate") =
+    base := [krate.to_string ()].to_vec ()
+    rest.remove 0
+    ()
+  | rest.first ().is_some_and (\s -> s == "self") =
+    rest.remove 0
+    ()
+  | rest.first ().is_some_and (\s -> s == "super") = ()
+  | rest.first ().is_some_and (\s -> s == krate || s.is_empty ()) = base := Vec::new ()
+  loop
+    | rest.first ().is_some_and (\s -> s == "super") =
+      rest.remove 0
+      base.pop ()
+      ()
+    | _ = break
+  base.extend rest
+  base.join "::"
+
+uses_into : &mut Facts -> &str -> &str -> Vec String -> &UseTree -> ()
+uses_into acc krate here prefix tree =
+  | tree is UseTree::Path p =
+    mut next = prefix.clone ()
+    next.push (p.ident.to_string ())
+    uses_into acc krate here next (&p.tree)
+  | tree is UseTree::Name n =
+    name = n.ident.to_string ()
+    | name == "self" = export_into acc here (resolved krate here (&prefix)) ((prefix.last ().cloned ()).unwrap_or_default ())
+    | _ =
+      mut segs = prefix.clone ()
+      segs.push (name.clone ())
+      export_into acc here (resolved krate here (&segs)) name
+  | tree is UseTree::Rename r =
+    mut segs = prefix.clone ()
+    segs.push (r.ident.to_string ())
+    export_into acc here (resolved krate here (&segs)) (r.rename.to_string ())
+  | tree is UseTree::Glob _ = export_into acc here (resolved krate here (&prefix)) ("*".to_string ())
+  | tree is UseTree::Group g =
+    mut it = g.items.iter ()
+    loop
+      Some t = it.next () else break
+      uses_into acc krate here (prefix.clone ()) t
+  ()
+
+export_into : &mut Facts -> &str -> String -> String -> ()
+export_into acc here target name =
+  | name != "_" = acc.exports.push (Export {
+    at = here.to_string (),
+    target,
+    name,
+  })
+  ()
+
+@cfg test
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+@cfg test
+paths : &Facts -> Vec String
+paths f = (f.items.iter ().map (\i -> "{i.kind} {i.path}")).collect ()
+
+test "files to modules"
+  assert_eq! \-> module_of "k" "src/lib.rs" \-> Some ("k".to_string ())
+  assert_eq! \-> module_of "k" "src/a/mod.rs" \-> Some ("k::a".to_string ())
+  assert_eq! \-> module_of "k" "src/a/b.rs" \-> Some ("k::a::b".to_string ())
+  assert_eq! \-> module_of "k" "src/main.rs" \-> None
+  assert_eq! \-> module_of "k" "src/bin/x.rs" \-> None
+  assert_eq! \-> module_of "k" "build.rs" \-> None
+  assert_eq! \-> module_of "k" "src/a.txt" \-> None
+
+test "public items with docs, signatures and lines; private and hidden ones left out"
+  src = "/// Adds.\n/// Twice.\npub fn add(a: u32, b: u32) -> u32 {{ a + b }}\nfn private() {{}}\n#[doc(hidden)]\npub fn secret() {{}}\n/// A point.\n#[derive(Clone)]\npub struct P {{\n    /// x.\n    pub x: i32,\n    y: i32,\n}}\npub struct T(pub u8, u16);\npub union U {{ a: u32 }}\n"
+  f = facts_of "k" "k" "src/lib.rs" src
+  assert_eq! \-> paths (&f) \-> strs (&["fn k::add", "struct k::P", "field k::P::x", "struct k::T", "union k::U"])
+  add = &f.items[0]
+  assert_eq! \-> add.doc \-> "Adds.\nTwice."
+  assert_eq! \-> add.sig \-> "pub fn add(a: u32, b: u32) -> u32"
+  assert_eq! \-> add.line \-> 3
+  assert! \-> !f.items[1].sig.contains "y:" && f.items[1].sig.contains "pub x: i32" \-> "{f.items[1].sig}"
+  assert_eq! \-> f.items[2].sig \-> "x: i32"
+  assert_eq! \-> f.failed \-> 0
+
+test "enums, traits, impls, consts, statics, types, macros"
+  src = "pub enum E {{ /// first\n A, B(u8, u16), C {{ x: u8 }}, #[doc(hidden)] D }}\npub trait Tr {{ /// run\n fn run(&self) -> u8 {{ 1 }} type Out; const N: usize; }}\npub struct S;\nimpl S {{ /// make\n pub fn new() -> Self {{ S }} fn hid() {{}} pub const K: u8 = 1; }}\nimpl Tr for S {{ fn run(&self) -> u8 {{ 2 }} type Out = u8; const N: usize = 1; }}\npub const C: u8 = 1;\npub static ST: u8 = 2;\npub type Al = Vec<u8>;\n/// mac\n#[macro_export]\nmacro_rules! mac {{ () => {{}} }}\nmacro_rules! local {{ () => {{}} }}\n"
+  f = facts_of "k" "k::m" "src/m.rs" src
+  assert_eq! \-> paths (&f) \-> strs (&["enum k::m::E", "variant k::m::E::A", "variant k::m::E::B", "variant k::m::E::C", "trait k::m::Tr", "method k::m::Tr::run", "type k::m::Tr::Out", "const k::m::Tr::N", "struct k::m::S", "method k::m::S::new", "const k::m::S::K", "const k::m::C", "static k::m::ST", "type k::m::Al", "macro k::mac"])
+  assert_eq! \-> f.items[1].doc \-> "first"
+  assert_eq! \-> f.items[2].sig \-> "B(u8, u16)"
+  braced = "C {{ x: u8 }}"
+  assert_eq! \-> f.items[3].sig \-> braced
+  assert! \-> f.items[4].sig.contains "fn run(&self) -> u8;" \-> "{f.items[4].sig}"
+  assert_eq! \-> f.items[5].sig \-> "fn run(&self) -> u8"
+  assert_eq! \-> f.items[7].sig \-> "const N: usize"
+  assert_eq! \-> f.items[9].doc \-> "make"
+  assert_eq! \-> f.items[10].sig \-> "const K: u8"
+  assert_eq! \-> f.items[14].sig \-> "macro_rules! mac"
+
+test "modules, re-exports, item macros read through, unparsable files"
+  src = "pub mod a;\nmod b;\npub mod c {{ pub fn f() {{}} }}\npub use self::b::Thing;\npub use b::*;\npub use crate::x::{{y::Z as W, self}};\npub use super::up::Up;\nuse hidden::Not;\npub use other_crate::Ext as _;\ncfg_rt! {{ pub fn g() {{}} pub use k::q::Q; }}\n"
+  f = facts_of "k" "k::m" "src/m.rs" src
+  assert_eq! \-> f.mods \-> ["k::m::a".to_string (), "k::m::c".to_string ()].to_vec ()
+  assert_eq! \-> paths (&f) \-> ["fn k::m::c::f".to_string (), "fn k::m::g".to_string ()].to_vec ()
+  got = (f.exports.iter ().map (\e -> "{e.at} {e.target} {e.name}")).collect () : Vec String
+  assert_eq! \-> got \-> strs (&["k::m k::m::b::Thing Thing", "k::m k::m::b *", "k::m k::x::y::Z W", "k::m k::x x", "k::m k::up::Up Up", "k::m k::q::Q Q"])
+  bad = facts_of "k" "k" "src/lib.rs" "pub fn ("
+  assert_eq! \-> bad.failed \-> 1
+  assert! \-> bad.items.is_empty ()
