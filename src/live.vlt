@@ -1,19 +1,22 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status, the file system,
+-- stdin and a monotonic clock. Plus the program edge: one layer that provides
+-- them, the settings from the environment, and `start`, which runs the
+-- program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- real machine (a scratch directory); the program is tested on in-memory
+-- capabilities in `app.vlt`.
 
-import std::io::Write
+import std::io::{BufRead, Write}
 import std::process::ExitCode
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
+import std::time::Instant
 
 import id_effect::{Effect, Layer, Never, sync}
 
-import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::app::{Settings, program}
+import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Files, Lines, Printer, Stderr, Stdin, Stdout, Timer, env}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -48,6 +51,87 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+-- The file system.
+data LiveDisk = LiveDisk
+
+-- A file as text; bytes that are not UTF-8 are replaced, not refused.
+read_text : &str -> Option String
+read_text path = ((std::fs::read path).ok ()).map (\b -> (String::from_utf8_lossy (&b)).into_owned ())
+
+-- Written to a temporary name first and renamed, so a reader never sees half a file.
+write_text : &str -> &str -> bool
+write_text path text =
+  target = std::path::Path::new path
+  | target.parent () is Some dir = (std::fs::create_dir_all dir).ok ()
+
+  part = "{path}.{std::process::id ()}.part"
+  (std::fs::write (&part) text).is_ok () && (std::fs::rename (&part) path).is_ok ()
+
+-- Every file under `dir`, depth first, sorted; symbolic links are not followed.
+files_under : &str -> Vec String
+files_under dir =
+  mut out   = Vec::new () : Vec String
+  mut stack = [dir.to_string ()].to_vec ()
+  loop
+    Some d = stack.pop () else break
+    mut found = entries (&d)
+    found.sort ()
+    found.reverse ()
+    mut it = found.into_iter ()
+    loop
+      Some e = it.next () else break
+      | e.1 = stack.push e.0
+      | _   = out.push e.0
+  out.sort ()
+  out
+
+-- A directory's entries: path, and whether it is a directory (not a link to one).
+entries : &str -> Vec (String, bool)
+entries dir =
+  | std::fs::read_dir dir is Ok rd = ((rd.flatten ()).map (\e -> (e.path ().to_string_lossy ().into_owned (), (e.file_type ()).is_ok_and (\t -> t.is_dir ())))).collect ()
+  | _ = Vec::new ()
+
+dirs_of : &str -> Vec String
+dirs_of dir =
+  mut out = (((entries dir).into_iter ().filter (\e -> e.1)).map (\e -> e.0)).collect () : Vec String
+  out.sort ()
+  out
+
+instance Disk LiveDisk
+  read : &Self -> String -> Effect (Option String) Never
+  read it path = sync $ move \-> read_text (&path)
+  write : &Self -> String -> String -> Effect bool Never
+  write it path text = sync $ move \-> write_text (&path) (&text)
+  walk : &Self -> String -> Effect (Vec String) Never
+  walk it dir = sync $ move \-> files_under (&dir)
+  dirs : &Self -> String -> Effect (Vec String) Never
+  dirs it dir = sync $ move \-> dirs_of (&dir)
+
+-- Stdin, a line at a time; None at the end or on an error.
+data LiveLines = LiveLines
+
+read_one : Option String
+read_one =
+  mut line = String::new ()
+  | std::io::stdin ().lock ().read_line (&mut line) is Ok n =
+    | n == 0 = None
+    | _      = Some line
+  | _ = None
+
+instance Lines LiveLines
+  next : &Self -> Effect (Option String) Never
+  next it = sync $ move \-> read_one ()
+
+-- Milliseconds since the program started.
+data LiveClock
+  since Instant
+
+instance Clock LiveClock
+  millis : &Self -> Effect u64 Never
+  millis it =
+    since = it.since
+    sync $ move \-> (u64::try_from (since.elapsed ().as_millis ())).unwrap_or (u64::MAX)
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,17 +142,54 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Files {
+  inner = Arc::new LiveDisk,
+}) (Stdin {
+  inner = Arc::new LiveLines,
+}) (Timer {
+  inner = Arc::new (LiveClock {
+    since = Instant::now (),
+  }),
 })
+
+var : &str -> Option String
+var key = ((std::env::var key).ok ()).filter (\v -> !v.is_empty ())
+
+-- The settings from the environment: CARGO_HOME (else ~/.cargo), and the
+-- cache in VDOCS_CACHE, else $XDG_CACHE_HOME/vdocs, else ~/.cache/vdocs.
+pub settings_of : Option String -> Option String -> Option String -> Option String -> String -> Settings
+settings_of home cargo xdg own cwd =
+  h = home.unwrap_or_default ()
+  cache =
+    | own is Some c = c
+    | xdg is Some x = "{x}/vdocs"
+    | _             = "{h}/.cache/vdocs"
+  Settings {
+    cwd,
+    cargo_home = cargo.unwrap_or ("{h}/.cargo"),
+    cache,
+  }
 
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
   code = Arc::new $ AtomicU8::new DIED
   args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  cwd  = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (".".to_string ())
+  s    = settings_of (var "HOME") (var "CARGO_HOME") (var "XDG_CACHE_HOME") (var "VDOCS_CACHE") cwd
+  _ran = ((program s (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
-test "the live capabilities print and keep the status"
+test "settings: CARGO_HOME and the cache, with their defaults"
+  d = settings_of (Some ("/h".to_string ())) None None None ("/w".to_string ())
+  assert_eq! \-> d.cargo_home \-> "/h/.cargo"
+  assert_eq! \-> d.cache \-> "/h/.cache/vdocs"
+  x = settings_of (Some ("/h".to_string ())) (Some ("/c".to_string ())) (Some ("/x".to_string ())) None ("/w".to_string ())
+  assert_eq! \-> (x.cargo_home, x.cache) \-> ("/c".to_string (), ("/x/vdocs".to_string ()))
+  o = settings_of None None (Some ("/x".to_string ())) (Some ("/o".to_string ())) ("/w".to_string ())
+  assert_eq! \-> o.cache \-> "/o"
+
+test "the live capabilities print, keep the status, read and write files, tell the time"
   out = (StdoutPrinter.print (String::new ())).block_on ()
   assert! \-> matches!(out, id_effect::Exit::Success(()))
   err = (StderrPrinter.print (String::new ())).block_on ()
@@ -80,3 +201,28 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+  dir = (std::env::temp_dir ()).join "vdocs-live-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  root = dir.to_string_lossy ().into_owned ()
+  wrote = (LiveDisk.write "{root}/a/b/x.rs" ("pub fn x() {{}}".to_string ())).block_on ()
+  assert! \-> matches!(wrote, id_effect::Exit::Success(true))
+  (LiveDisk.write "{root}/a/y.rs" ("y".to_string ())).block_on ()
+  (std::fs::write (dir.join "z.bin") ([255, 120].to_vec ())).ok ()
+  read = (LiveDisk.read "{root}/z.bin").block_on ()
+  assert! \-> matches!(read, id_effect::Exit::Success(Some(ref t)) if t.ends_with('x'))
+  gone = (LiveDisk.read "{root}/none").block_on ()
+  assert! \-> matches!(gone, id_effect::Exit::Success(None))
+  walked = files_under (&root)
+  assert_eq! \-> walked \-> ["{root}/a/b/x.rs", "{root}/a/y.rs", "{root}/z.bin"].to_vec ()
+  listed = (LiveDisk.walk (root.clone ())).block_on ()
+  assert! \-> matches!(listed, id_effect::Exit::Success(ref v) if v.len() == 3)
+  subs = (LiveDisk.dirs (root.clone ())).block_on ()
+  assert! \-> matches!(subs, id_effect::Exit::Success(ref v) if v.len() == 1)
+  assert! \-> (files_under "/nonexistent-vdocs").is_empty ()
+  clock = LiveClock {
+    since = Instant::now (),
+  }
+  t = (clock.millis ()).block_on ()
+  assert! \-> matches!(t, id_effect::Exit::Success(_))
+  assert! \-> !(write_text "/proc/vdocs-cannot" "x")
+  (std::fs::remove_dir_all $ &dir).ok ()

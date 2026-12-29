@@ -31,4 +31,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, app, live, lock, extract, public, store);
+voltaic!(cli, ports, lock, extract, public, store, rank, answer, mcp, app, live);

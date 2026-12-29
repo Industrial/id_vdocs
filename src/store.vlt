@@ -92,21 +92,21 @@ decoded p text =
 
 test "a crate survives the round trip, escapes included"
   d = Doc {
-    path = "k::f".to_string (),
-    kind = "fn".to_string (),
-    sig = "pub fn f(\n    a: u8,\n)".to_string (),
-    doc = "Tab\there, a \\ backslash.\r\n\n```\nlet x = 1;\n```".to_string (),
-    file = "src/lib.rs".to_string (),
+    path = ("k::f".to_string ()),
+    kind = ("fn".to_string ()),
+    sig = ("pub fn f(\n    a: u8,\n)".to_string ()),
+    doc = ("Tab\there, a \\ backslash.\r\n\n```\nlet x = 1;\n```".to_string ()),
+    file = ("src/lib.rs".to_string ()),
     line = 7,
     shown = false,
   }
   p = Pkg {
-    name = "k".to_string (),
-    version = "1.0.0".to_string (),
+    name = ("k".to_string ()),
+    version = ("1.0.0".to_string ()),
   }
   c = Crate {
-    name = "k".to_string (),
-    version = "1.0.0".to_string (),
+    name = ("k".to_string ()),
+    version = ("1.0.0".to_string ()),
     docs = [d.clone ()].to_vec (),
   }
   text = encoded (&c)
@@ -120,8 +120,8 @@ test "a crate survives the round trip, escapes included"
 
 test "another format, crate or version is not read; a broken line is skipped"
   p = Pkg {
-    name = "k".to_string (),
-    version = "1.0.0".to_string (),
+    name = ("k".to_string ()),
+    version = ("1.0.0".to_string ()),
   }
   assert_eq! \-> decoded (&p) "vdocs-store 0\tk\t1.0.0\n" \-> None
   assert_eq! \-> decoded (&p) "vdocs-store 1\tk\t1.0.1\n" \-> None

@@ -81,4 +81,4 @@ test "a lock with nothing in it, and a malformed value"
 
 test "candidates walk up to the root"
   got = candidates "/a/b"
-  assert_eq! \-> got \-> ["/a/b/Cargo.lock".to_string (), "/a/Cargo.lock".to_string (), "/Cargo.lock".to_string ()].to_vec ()
+  assert_eq! \-> got \-> ["/a/b/Cargo.lock".to_string (), ("/a/Cargo.lock".to_string ()), "/Cargo.lock".to_string ()].to_vec ()

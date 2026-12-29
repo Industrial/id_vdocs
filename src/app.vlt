@@ -1,45 +1,41 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`. The decisions are the
+-- pure modules (lock, extract, public, store, rank, answer, mcp, cli); this
+-- file only reads, writes and prints in the order they ask for, so the tests
+-- below run the whole program, the MCP server included, on in-memory
+-- capabilities.
+--
+-- Loading the docs of a Cargo.lock: find the lock, list the registry source
+-- roots, and for each locked crate read its cache file, or else read its
+-- sources, extract, resolve and write the cache file. Crates are loaded one
+-- after the other (`for_each_par`, sequential); nothing here loops by hand
+-- around an effect.
 
-import id_effect::{Effect, Need, Never, need}
+import std::sync::{Arc, Mutex, PoisonError}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import id_effect::{Concurrency, Effect, Need, Never, Schedule, for_each_par, need, succeed, sync}
+
+import serde_json::Value
+
+import crate::answer::{Corpus, How, Loaded, corpus_of, itemed, reported, searched}
+import crate::cli::{Ask, Command, USAGE, parse_args}
+import crate::extract::{Facts, facts_of, module_of}
+import crate::lock::{Pkg, candidates, ident_of, packages}
+import crate::mcp::{Request, ask_of, called, missing_of, request_of}
+import crate::ports::{AppEnv, Exit, Files, Stderr, Stdin, Stdout, Timer}
+import crate::public::{merged, published}
+import crate::store::{Crate, decoded, encoded, file_of}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
+-- Where things are: the working directory, the cargo home whose
+-- registry/src holds crate sources, the cache directory.
 @derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
+pub data Settings
+  pub cwd        String
+  pub cargo_home String
+  pub cache      String
 
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vdocs {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vdocs: {why}\n{USAGE}\n",
-    code = 2,
-  }
+-- The effects, one per capability method.
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -56,25 +52,308 @@ exit_with code =
   exit : Need Exit = need ()
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
+read_file : String -> Effect (Option String) Never AppEnv
+read_file path =
+  f : Need Files = need ()
+  f.flat_map (move \d -> (d.inner.read path).any_env ())
+
+write_file : String -> String -> Effect bool Never AppEnv
+write_file path text =
+  f : Need Files = need ()
+  f.flat_map (move \d -> (d.inner.write path text).any_env ())
+
+walk_dir : String -> Effect (Vec String) Never AppEnv
+walk_dir dir =
+  f : Need Files = need ()
+  f.flat_map (move \d -> (d.inner.walk dir).any_env ())
+
+dirs_in : String -> Effect (Vec String) Never AppEnv
+dirs_in dir =
+  f : Need Files = need ()
+  f.flat_map (move \d -> (d.inner.dirs dir).any_env ())
+
+next_line : Effect (Option String) Never AppEnv
+next_line =
+  i : Need Stdin = need ()
+  i.flat_map (move \s -> (s.inner.next ()).any_env ())
+
+now : Effect u64 Never AppEnv
+now =
+  t : Need Timer = need ()
+  t.flat_map (move \c -> (c.inner.millis ()).any_env ())
+
 -- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
+finish : String -> String -> u8 -> Effect () Never AppEnv
+finish output error code = ((say output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
 
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+-- Finding the Cargo.lock.
+
+-- Where to look: `--lock` (a file, or the directory holding Cargo.lock), or
+-- the working directory and each above it.
+pub lock_paths : &Settings -> Option (&String) -> Vec String
+lock_paths s want =
+  | want is Some g =
+    abs =
+      | g.starts_with '/' = g.clone ()
+      | _                 = "{s.cwd}/{g}"
+    | abs.ends_with ".lock" = [abs].to_vec ()
+    | _                     = ["{abs}/Cargo.lock"].to_vec ()
+  | _ = candidates (&s.cwd)
+
+with_path : String -> Option String -> Option (String, String)
+with_path path text = text.map (\t -> (path, t))
+
+-- The first lock that can be read: its path and text.
+found_lock : Vec String -> Effect (Option (String, String)) Never AppEnv
+found_lock paths = (for_each_par paths (\p -> (read_file (p.clone ())).map (move \t -> with_path p t)) Concurrency::Sequential).map (\all -> (all.into_iter ().flatten ()).next ())
+
+-- Loading one crate.
+
+missing : Pkg -> Loaded
+missing p = Loaded {
+  krate = Crate {
+    name = p.name,
+    version = p.version,
+    docs = Vec::new (),
+  },
+  how = How::Missing,
+  bytes = 0,
+  failed = 0,
+}
+
+-- One source file of a crate: where it is, where it sits in the crate, its module.
+@derive Debug Clone
+data Src
+  path String
+  rel  String
+  here String
+
+@derive Debug Clone
+data Read
+  rel  String
+  here String
+  text (Option String)
+
+sources : &str -> &str -> &[String] -> Vec Src
+sources krate dir files =
+  prefix = "{dir}/"
+  mut out = Vec::new () : Vec Src
+  mut it = files.iter ()
+  loop
+    Some f = it.next () else break
+    rel = ((f.strip_prefix (&prefix)).unwrap_or f).to_string ()
+    | module_of krate (&rel) is Some here = out.push (Src {
+      path = f.clone (),
+      rel,
+      here,
+    })
+  out
+
+facts_for : &str -> &Read -> Facts
+facts_for krate r =
+  | &r.text is Some t = facts_of krate (&r.here) (&r.rel) t
+  | _                 =
+    mut f = Facts::default ()
+    f.failed := 1
+    f
+
+-- The crate from what its files hold, written to the cache.
+indexed : String -> Pkg -> Vec Read -> Effect Loaded Never AppEnv
+indexed cache pkg reads =
+  krate = ident_of (&pkg.name)
+  all   = merged ((reads.iter ().map (\r -> facts_for (&krate) r)).collect ())
+  docs  = published (&all)
+  c = Crate {
+    name = pkg.name.clone (),
+    version = pkg.version.clone (),
+    docs,
+  }
+  text   = encoded (&c)
+  bytes  = text.len ()
+  failed = all.failed
+  (write_file (file_of (&cache) (&pkg)) text).map (move \_ -> Loaded {
+    krate = c,
+    how = How::Indexed,
+    bytes,
+    failed,
+  })
+
+read_src : Src -> Effect Read Never AppEnv
+read_src s = (read_file s.path).map (move \text -> Read {
+  rel = s.rel,
+  here = s.here,
+  text,
+})
+
+from_files : String -> Pkg -> Option (String, Vec String) -> Effect Loaded Never AppEnv
+from_files cache pkg found =
+  | found is Some listed =
+    srcs = sources (&ident_of (&pkg.name)) (&listed.0) (&listed.1)
+    (for_each_par srcs read_src Concurrency::Sequential).flat_map (move \reads -> indexed cache pkg reads)
+  | _ = succeed (missing pkg)
+
+listed_dir : String -> Effect (String, Vec String) Never AppEnv
+listed_dir dir = (walk_dir "{dir}/src").map (move \files -> (dir, files))
+
+-- A crate's sources: `name-version` under one of the registry roots.
+from_source : String -> Arc (Vec String) -> Pkg -> Effect Loaded Never AppEnv
+from_source cache roots pkg =
+  dirs = ((roots.iter ()).map (\r -> "{r}/{pkg.name}-{pkg.version}")).collect () : Vec String
+  (for_each_par dirs listed_dir Concurrency::Sequential).flat_map (move \all -> from_files cache pkg ((all.into_iter ()).find (\x -> !x.1.is_empty ())))
+
+after_cache : String -> Arc (Vec String) -> Pkg -> Option String -> Effect Loaded Never AppEnv
+after_cache cache roots pkg stored =
+  hit = (stored.as_ref ()).and_then (\t -> decoded (&pkg) t)
+  | hit is Some krate = succeed (Loaded {
+    krate,
+    how = How::Cached,
+    bytes = (stored.map (\t -> t.len ())).unwrap_or 0,
+    failed = 0,
+  })
+  | _ = from_source cache roots pkg
+
+-- One crate: from the cache, else from its sources.
+crate_loaded : String -> Arc (Vec String) -> Pkg -> Effect Loaded Never AppEnv
+crate_loaded cache roots pkg = (read_file (file_of (&cache) (&pkg))).flat_map (move \stored -> after_cache cache roots pkg stored)
+
+-- The docs of a Cargo.lock.
+
+finished : String -> u64 -> Vec Loaded -> Effect (Result Corpus String) Never AppEnv
+finished lock start all = now ().map (move \end -> Ok (corpus_of lock all (end.saturating_sub start)))
+
+with_roots : String -> String -> u64 -> Vec Pkg -> Vec String -> Effect (Result Corpus String) Never AppEnv
+with_roots cache lock start pkgs roots =
+  shared = Arc::new roots
+  (for_each_par pkgs (move \p -> crate_loaded (cache.clone ()) (shared.clone ()) p) Concurrency::Sequential).flat_map (move \all -> finished lock start all)
+
+with_lock : Settings -> String -> u64 -> Option (String, String) -> Effect (Result Corpus String) Never AppEnv
+with_lock s nowhere start lock =
+  | lock is Some found =
+    pkgs  = packages (&found.1)
+    cache = s.cache.clone ()
+    (dirs_in "{s.cargo_home}/registry/src").flat_map (move \roots -> with_roots cache found.0 start pkgs roots)
+  | _ = succeed (Err nowhere)
+
+pub corpus_for : Settings -> Ask -> Effect (Result Corpus String) Never AppEnv
+corpus_for s ask =
+  paths = lock_paths (&s) (ask.lock.as_ref ())
+  nowhere =
+    | ask.lock.is_some () = "no Cargo.lock at {paths.join ", "}"
+    | _                   = "no Cargo.lock at or above {s.cwd}"
+  now ().flat_map (move \start -> (found_lock paths).flat_map (move \lock -> with_lock s nowhere start lock))
+
+-- A tool's answer over the docs: the text, and whether it is an error.
+pub answer_of : &str -> &Ask -> &Corpus -> &str -> (String, bool)
+answer_of tool ask c cache =
+  | tool == "search" = searched c ask
+  | tool == "item"   = itemed c ask
+  | _                = (reported c cache, false)
+
+-- The command line.
+
+told : String -> Ask -> String -> Result Corpus String -> Effect () Never AppEnv
+told tool ask cache r =
+  | r is Ok c =
+    (text, bad) = answer_of (&tool) (&ask) (&c) (&cache)
+    | bad = finish (String::new ()) "vdocs: {text}\n" 1
+    | _   = finish text (String::new ()) 0
+  | r is Err why = finish (String::new ()) "vdocs: {why}\n" 1
+
+asked : Settings -> String -> Ask -> Effect () Never AppEnv
+asked s tool ask =
+  cache = s.cache.clone ()
+  (corpus_for s (ask.clone ())).flat_map (move \r -> told tool ask cache r)
+
+run : Settings -> Command -> Effect () Never AppEnv
+run s command =
+  | command is Command::Search ask = asked s ("search".to_string ()) ask
+  | command is Command::Item ask   = asked s ("item".to_string ()) ask
+  | command is Command::Index ask  = asked s ("index".to_string ()) ask
+  | command is Command::Mcp        = (serve s).flat_map (move \_ -> exit_with 0)
+  | command is Command::Version    = finish "vdocs {VERSION}\n" (String::new ()) 0
+  | _                              = finish "{USAGE}\n" (String::new ()) 0
+
+-- The arguments (the program's name left out) to what the program does.
+pub program : Settings -> Vec String -> Effect () Never AppEnv
+program s args =
+  parsed = parse_args (&args)
+  | parsed is Ok command = run s command
+  | parsed is Err why    = finish (String::new ()) "vdocs: {why}\n{USAGE}\n" 2
+
+-- The MCP server: one step per line, repeated on `Schedule::forever` while
+-- stdin is open. The docs are loaded on the first call that needs them and
+-- kept for the session (per `lock` argument).
+
+type Held = Arc (Mutex (Option (Option String, Arc Corpus)))
+
+kept : &Held -> &Option String -> Option (Arc Corpus)
+kept held lock =
+  slot = held.lock ().unwrap_or_else PoisonError::into_inner
+  ((slot.as_ref ()).filter (\h -> h.0 == *lock)).map (\h -> Arc::clone (&h.1))
+
+keep : Held -> Option String -> Arc Corpus -> ()
+keep held lock c =
+  mut slot = held.lock ().unwrap_or_else PoisonError::into_inner
+  *slot := Some ((lock, c))
+  ()
+
+replied : String -> Effect bool Never AppEnv
+replied line = (say "{line}\n").map (\_ -> true)
+
+over : Value -> String -> Ask -> String -> Arc Corpus -> Effect bool Never AppEnv
+over id tool ask cache c =
+  (text, bad) = answer_of (&tool) (&ask) (&c) (&cache)
+  replied $ called id text bad
+
+loaded_reply : Held -> Value -> String -> Ask -> String -> Result Corpus String -> Effect bool Never AppEnv
+loaded_reply held id tool ask cache r =
+  | r is Ok c =
+    shared = Arc::new c
+    lock   = ask.lock.clone ()
+    stored = Arc::clone (&shared)
+    (sync (move \-> keep held lock stored)).flat_map (move \_ -> over id tool ask cache shared)
+  | r is Err why = replied $ called id why true
+
+tool_call : Arc Settings -> Held -> Value -> String -> Value -> Effect bool Never AppEnv
+tool_call s held id tool args =
+  ask   = ask_of (&tool) (&args)
+  cache = s.cache.clone ()
+  | missing_of (&tool) (&ask) is Some why = replied $ called id why true
+  | kept (&held) (&ask.lock) is Some c = over id tool ask cache c
+  | _ = (corpus_for ((*s).clone ()) (ask.clone ())).flat_map (move \r -> loaded_reply held id tool ask cache r)
+
+handled : Arc Settings -> Held -> Option String -> Effect bool Never AppEnv
+handled s held line =
+  | line is Some text =
+    r = request_of (&text)
+    | r is Request::Answer out          = replied out
+    | r is Request::Call id tool args   = tool_call s held id tool args
+    | _                                 = succeed true
+  | _ = succeed false
+
+step : Arc Settings -> Held -> Effect bool Never AppEnv
+step s held = next_line ().flat_map (move \line -> handled s held line)
+
+pub serve : Settings -> Effect () Never AppEnv
+serve s =
+  held   = Arc::new (Mutex::new None) : Held
+  shared = Arc::new s
+  (Effect::repeat (move \-> step (Arc::clone (&shared)) (Arc::clone (&held))) ((Schedule::forever ()).while_input (\more -> *more))).map (\_ -> ())
+
+-- In-memory capabilities: printers and an exit status that record, a disk
+-- in a map, stdin from a list, a clock that steps.
 
 @cfg test
-import std::sync::{Arc, Mutex, PoisonError}
+import std::collections::{BTreeMap, VecDeque}
 
 @cfg test
-import id_effect::{Layer, run_test, sync}
+import std::sync::atomic::{AtomicU64, Ordering}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import id_effect::{Layer, run_test}
+
+@cfg test
+import crate::ports::{Clock, Disk, Exiting, Lines, Printer, env}
 
 @cfg test
 data Recorder
@@ -96,16 +375,97 @@ instance Exiting StatusRecorder
   exit : &Self -> u8 -> Effect () Never
   exit it code =
     kept = Arc::clone $ &it.code
-    sync $ move \-> store (&kept) code
+    sync $ move \-> store_code (&kept) code
 
 @cfg test
-store : &Mutex (Option u8) -> u8 -> ()
-store cell code =
+store_code : &Mutex (Option u8) -> u8 -> ()
+store_code cell code =
   mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
   *held := Some code
   ()
 
--- What a run printed and the status it set.
+@cfg test
+type Tree = Arc (Mutex (BTreeMap String String))
+
+@cfg test
+data MemDisk
+  files Tree
+  reads (Arc AtomicU64)
+
+@cfg test
+put : &Tree -> String -> String -> bool
+put files path text =
+  (files.lock ().unwrap_or_else PoisonError::into_inner).insert path text
+  true
+
+@cfg test
+under : &Tree -> &str -> Vec String
+under files dir =
+  prefix = "{dir}/"
+  (((files.lock ().unwrap_or_else PoisonError::into_inner).keys ()).filter (\k -> k.starts_with (&prefix))).cloned ().collect ()
+
+@cfg test
+subdirs : &Tree -> &str -> Vec String
+subdirs files dir =
+  prefix = "{dir}/"
+  mut out = Vec::new () : Vec String
+  mut it = (under files dir).into_iter ()
+  loop
+    Some k = it.next () else break
+    rest = ((k.strip_prefix (&prefix)).unwrap_or "").to_string ()
+    | rest.split_once '/' is Some parts =
+      d = "{prefix}{parts.0}"
+      | !(out.contains (&d)) = out.push d
+  out
+
+@cfg test
+instance Disk MemDisk
+  read : &Self -> String -> Effect (Option String) Never
+  read it path =
+    files = Arc::clone $ &it.files
+    reads = Arc::clone $ &it.reads
+    sync $ move \-> counted (&reads) (((files.lock ().unwrap_or_else PoisonError::into_inner).get (&path)).cloned ())
+  write : &Self -> String -> String -> Effect bool Never
+  write it path text =
+    files = Arc::clone $ &it.files
+    sync $ move \-> put (&files) path text
+  walk : &Self -> String -> Effect (Vec String) Never
+  walk it dir =
+    files = Arc::clone $ &it.files
+    sync $ move \-> under (&files) (&dir)
+  dirs : &Self -> String -> Effect (Vec String) Never
+  dirs it dir =
+    files = Arc::clone $ &it.files
+    sync $ move \-> subdirs (&files) (&dir)
+
+@cfg test
+counted : &AtomicU64 -> Option String -> Option String
+counted reads got =
+  reads.fetch_add 1 Ordering::SeqCst
+  got
+
+@cfg test
+data MemLines
+  lines (Arc (Mutex (VecDeque String)))
+
+@cfg test
+instance Lines MemLines
+  next : &Self -> Effect (Option String) Never
+  next it =
+    lines = Arc::clone $ &it.lines
+    sync $ move \-> (lines.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+
+@cfg test
+data Steps
+  at (Arc AtomicU64)
+
+@cfg test
+instance Clock Steps
+  millis : &Self -> Effect u64 Never
+  millis it =
+    at = Arc::clone $ &it.at
+    sync $ move \-> at.fetch_add 1500 Ordering::SeqCst
+
 @derive Debug Clone PartialEq Eq
 @cfg test
 data Ran
@@ -114,49 +474,121 @@ data Ran
   code (Option u8)
 
 @cfg test
-ran : &[&str] -> Ran
-ran args =
+settings : Settings
+settings = Settings {
+  cwd = ("/p/sub".to_string ()),
+  cargo_home = ("/cargo".to_string ()),
+  cache = ("/cache/vdocs".to_string ()),
+}
+
+@cfg test
+const LIB : &str = "//! Demo.\n\n/// A thing that does things.\n///\n/// ```\n/// let t = demo::Thing::new();\n/// ```\npub struct Thing;\n\nimpl Thing {{\n    /// Makes one.\n    pub fn new() -> Self {{ Thing }}\n}}\n\npub mod inner;\npub use inner::*;\n"
+
+@cfg test
+const LOCK : &str = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gone\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p\"\nversion = \"0.1.0\"\n"
+
+-- A disk with a project at /p (its lock), demo 1.0.0 in the registry, and a
+-- broken file in it; `gone` is locked but has no source.
+@cfg test
+disk : Tree
+disk =
+  files = Arc::new $ Mutex::new $ BTreeMap::new ()
+  put (&files) ("/p/Cargo.lock".to_string ()) (LOCK.to_string ())
+  put (&files) ("/cargo/registry/src/idx/demo-1.0.0/src/lib.rs".to_string ()) (LIB.to_string ())
+  put (&files) ("/cargo/registry/src/idx/demo-1.0.0/src/inner.rs".to_string ()) ("/// Inner fn.\npub fn helper(x: u8) -> u8 {{ x }}\n".to_string ())
+  put (&files) ("/cargo/registry/src/idx/demo-1.0.0/src/broken.rs".to_string ()) ("pub fn (".to_string ())
+  put (&files) ("/cargo/registry/src/idx/demo-1.0.0/build.rs".to_string ()) ("fn main() {{}}".to_string ())
+  files
+
+@cfg test
+ran_on : &Tree -> &[&str] -> &[&str] -> Ran
+ran_on files args input =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
-  printed = Stdout {
+  layer = Layer::succeed $ env (Stdout {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &out,
     }),
-  }
-  warned = Stderr {
+  }) (Stderr {
     inner = Arc::new (Recorder {
       text = Arc::clone $ &err,
     }),
-  }
-  status = Exit {
+  }) (Exit {
     inner = Arc::new (StatusRecorder {
       code = Arc::clone $ &code,
     }),
-  }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  }) (Files {
+    inner = Arc::new (MemDisk {
+      files = Arc::clone files,
+      reads = Arc::new $ AtomicU64::new 0,
+    }),
+  }) (Stdin {
+    inner = Arc::new (MemLines {
+      lines = Arc::new $ Mutex::new $ (input.iter ().map (\l -> l.to_string ())).collect (),
+    }),
+  }) (Timer {
+    inner = Arc::new (Steps {
+      at = Arc::new $ AtomicU64::new 0,
+    }),
+  })
+  _exit = run_test $ (program (settings ()) ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
+test "index reads the sources once, then the cache"
+  files = disk ()
+  first = ran_on (&files) (&["index"]) (&[])
+  assert_eq! \-> first.code \-> Some 0
+  assert! \-> first.out.starts_with "/p/Cargo.lock: 2 locked crates, 1 indexed now, 0 from the cache, 1 without source; 3 items, " \-> "{first.out}"
+  assert! \-> first.out.contains "1 files syn could not parse" && first.out.contains "brings them): gone 2.0.0" && first.out.contains "; 1.5s\n" \-> "{first.out}"
+  stored = ((files.lock ().unwrap_or_else PoisonError::into_inner).get "/cache/vdocs/demo@1.0.0.tsv").cloned ()
+  assert! \-> stored.is_some_and (\t -> t.contains "demo::helper")
+  again = ran_on (&files) (&["index"]) (&[])
+  assert! \-> again.out.contains "0 indexed now, 1 from the cache" \-> "{again.out}"
 
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vdocs" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
+test "search and item from the command line"
+  files = disk ()
+  found = ran_on (&files) (&["search", "thing", "new"]) (&[])
+  assert_eq! \-> found.code \-> Some 0
+  assert! \-> found.out.starts_with "demo 1.0.0\n  fn demo::Thing::new() -> Self — Makes one.\n" \-> "{found.out}"
+  whole = ran_on (&files) (&["item", "demo::Thing"]) (&[])
+  assert! \-> whole.out.starts_with "demo 1.0.0 · struct demo::Thing · src/lib.rs:8\npub struct Thing;\n\nA thing that does things." \-> "{whole.out}"
+  assert! \-> whole.out.contains "let t = demo::Thing::new();" && whole.out.contains "members: new" \-> "{whole.out}"
+  helper = ran_on (&files) (&["item", "helper", "--lock", "/p"]) (&[])
+  assert! \-> helper.out.contains "fn demo::helper · src/inner.rs:2" \-> "{helper.out}"
+  gone = ran_on (&files) (&["search", "x", "--crate", "gone"]) (&[])
+  assert_eq! \-> gone.code \-> Some 1
+  assert! \-> gone.err.contains "cargo fetch" \-> "{gone.err}"
+
+test "no lock, a bad command line, help and version"
+  files = Arc::new $ Mutex::new $ BTreeMap::new ()
+  none = ran_on (&files) (&["search", "x"]) (&[])
+  assert_eq! \-> none.code \-> Some 1
+  assert_eq! \-> none.err \-> "vdocs: no Cargo.lock at or above /p/sub\n"
+  bad = ran_on (&files) (&["--loud"]) (&[])
+  assert_eq! \-> bad.code \-> Some 2
+  assert! \-> bad.err.starts_with "vdocs: no command named --loud\nusage:" \-> "{bad.err}"
+  help = ran_on (&files) (&[]) (&[])
+  assert! \-> help.out.starts_with "usage: vdocs search" \-> "{help.out}"
+  version = ran_on (&files) (&["--version"]) (&[])
   assert_eq! \-> version.out \-> format! \-> "vdocs {VERSION}\n"
+  rel = lock_paths (&settings ()) (Some (&"other/Cargo.lock".to_string ()))
+  assert_eq! \-> rel \-> ["/p/sub/other/Cargo.lock".to_string ()].to_vec ()
 
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vdocs: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+test "the MCP server answers a session, loading the docs once"
+  files = disk ()
+  session = ["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}", "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"Thing\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{\"path\":\"demo::helper\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{\"lock\":\"/nowhere\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{}}}}}}"]
+  r = ran_on (&files) (&["mcp"]) (&session)
+  assert_eq! \-> r.code \-> Some 0
+  lines = (r.out.lines ().map (\l -> (serde_json::from_str l).expect "json")).collect () : Vec Value
+  assert_eq! \-> lines.len () \-> 6
+  assert_eq! \-> lines[0]["result"]["serverInfo"]["name"] \-> "vdocs"
+  assert! \-> (lines[1]["result"]["content"][0]["text"].as_str ().unwrap_or "").starts_with "demo 1.0.0\n  struct demo::Thing" \-> "{lines[1]}"
+  assert! \-> (lines[2]["result"]["content"][0]["text"].as_str ().unwrap_or "").contains "fn demo::helper" \-> "{lines[2]}"
+  assert_eq! \-> lines[3]["result"]["isError"] \-> true
+  assert_eq! \-> lines[4]["result"]["content"][0]["text"] \-> "no Cargo.lock at /nowhere/Cargo.lock"
+  assert! \-> (lines[5]["result"]["content"][0]["text"].as_str ().unwrap_or "").contains "1 indexed now" \-> "{lines[5]}"

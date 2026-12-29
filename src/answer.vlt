@@ -1,0 +1,156 @@
+-- The docs of one Cargo.lock, and the answers to the three questions over
+-- them (pure): `search`, `item`, `index`. The command line and the MCP tools
+-- print the same text.
+
+import crate::cli::Ask
+import crate::rank::{LIMIT, rendered_item, rendered_search, search, wanted}
+import crate::store::Crate
+
+-- Where a crate's docs came from on this run.
+@derive Debug Clone Copy PartialEq Eq
+pub data How
+  = Cached
+  | Indexed
+  | Missing
+
+@derive Debug Clone PartialEq Eq
+pub data Loaded
+  pub krate  Crate
+  pub how    How
+  pub bytes  usize
+  pub failed usize
+
+@derive Debug Clone PartialEq Eq
+pub data Corpus
+  pub lock    String
+  pub crates  (Vec Crate)
+  pub missing (Vec String)
+  pub indexed usize
+  pub cached  usize
+  pub bytes   usize
+  pub failed  usize
+  pub millis  u64
+
+pub corpus_of : String -> Vec Loaded -> u64 -> Corpus
+corpus_of lock all millis =
+  mut c = Corpus {
+    lock,
+    crates = Vec::new (),
+    missing = Vec::new (),
+    indexed = 0,
+    cached = 0,
+    bytes = 0,
+    failed = 0,
+    millis,
+  }
+  mut it = all.into_iter ()
+  loop
+    Some l = it.next () else break
+    c.bytes := c.bytes + l.bytes
+    c.failed := c.failed + l.failed
+    | l.how == How::Missing = c.missing.push "{l.krate.name} {l.krate.version}"
+    | l.how == How::Indexed =
+      c.indexed := c.indexed + 1
+      c.crates.push l.krate
+    | _ =
+      c.cached := c.cached + 1
+      c.crates.push l.krate
+  c
+
+-- A crate filter that keeps nothing is an error that says why.
+unknown : &Corpus -> &Ask -> Option String
+unknown c ask =
+  | &ask.krate is Some f =
+    name = ((f.split '@').next ()).unwrap_or ""
+    | c.crates.iter ().any (\k -> wanted (Some (f.as_str ())) k) = None
+    | c.missing.iter ().any (\m -> m.starts_with (&"{name} ")) = Some "{f} is locked but its source is not in the registry; run `cargo fetch` in the project"
+    | _ = Some "no crate {f} in {c.lock}"
+  | _ = None
+
+-- `search`: the answer, and whether it is an error.
+pub searched : &Corpus -> &Ask -> (String, bool)
+searched c ask =
+  query = ask.words.join " "
+  | unknown c ask is Some why = (why, true)
+  | _ =
+    hits = search (&c.crates) (&query) (ask.krate.as_deref ())
+    (rendered_search (&c.crates) (&hits) (&query) (ask.limit.unwrap_or LIMIT), false)
+
+-- `item`.
+pub itemed : &Corpus -> &Ask -> (String, bool)
+itemed c ask =
+  path = ask.words.join " "
+  | unknown c ask is Some why = (why, true)
+  | _ = (rendered_item (&c.crates) (&path) (ask.krate.as_deref ()), false)
+
+mb : usize -> String
+mb bytes =
+  tenths = (bytes * 10 + 524288) / 1048576
+  "{tenths / 10}.{tenths % 10} MB"
+
+seconds : u64 -> String
+seconds ms = "{ms / 1000}.{(ms % 1000) / 100}s"
+
+-- `index`: what the run did and what the docs take.
+pub reported : &Corpus -> &str -> String
+reported c cache =
+  items = (c.crates.iter ().map (\k -> k.docs.len ())).sum () : usize
+  total = c.crates.len () + c.missing.len ()
+  mut out = "{c.lock}: {total} locked crates, {c.indexed} indexed now, {c.cached} from the cache, {c.missing.len ()} without source; {items} items, {mb c.bytes} in {cache}; {seconds c.millis}\n"
+  | c.failed > 0 = out.push_str (&"{c.failed} files syn could not parse were skipped\n")
+
+  | !c.missing.is_empty () =
+    shown = ((c.missing.iter ().take 10).cloned ()).collect () : Vec String
+    out.push_str (&"without source (cargo fetch brings them): {shown.join ", "}\n")
+  out
+
+@cfg test
+import crate::extract::Doc
+
+@cfg test
+loaded : &str -> How -> Loaded
+loaded name how = Loaded {
+  krate = Crate {
+    name = name.to_string (),
+    version = ("1.0.0".to_string ()),
+    docs = [Doc {
+      path = "{name}::Thing",
+      kind = ("struct".to_string ()),
+      sig = ("pub struct Thing".to_string ()),
+      doc = ("A thing.".to_string ()),
+      file = ("src/lib.rs".to_string ()),
+      line = 3,
+      shown = true,
+    }].to_vec (),
+  },
+  how,
+  bytes = 2097152,
+  failed = 1,
+}
+
+@cfg test
+ask : &[&str] -> Option (&str) -> Ask
+ask words krate = Ask {
+  words = (words.iter ().map (\w -> w.to_string ())).collect (),
+  krate = krate.map (\k -> k.to_string ()),
+  limit = None,
+  lock = None,
+}
+
+test "a corpus counts what each crate cost"
+  c = corpus_of ("/p/Cargo.lock".to_string ()) ([loaded "a" How::Indexed, loaded "b" How::Cached, loaded "c" How::Missing].to_vec ()) 2345
+  assert_eq! \-> (c.indexed, c.cached, c.missing.len (), c.crates.len (), c.failed) \-> (1, 1, 1, 2, 3)
+  text = reported (&c) "/cache"
+  assert! \-> text.starts_with "/p/Cargo.lock: 3 locked crates, 1 indexed now, 1 from the cache, 1 without source; 2 items, 6.0 MB in /cache; 2.3s\n" \-> "{text}"
+  assert! \-> text.contains "3 files syn could not parse" && text.contains "cargo fetch brings them): c 1.0.0" \-> "{text}"
+
+test "search and item answer, a crate filter that keeps nothing says why"
+  c = corpus_of ("/p/Cargo.lock".to_string ()) ([loaded "a" How::Indexed, loaded "c" How::Missing].to_vec ()) 1
+  (s, bad) = searched (&c) (&ask (&["thing"]) None)
+  assert! \-> !bad && s.starts_with "a 1.0.0\n  struct a::Thing — A thing." \-> "{s}"
+  (i, bad2) = itemed (&c) (&ask (&["a::Thing"]) (Some "a@1.0.0"))
+  assert! \-> !bad2 && i.starts_with "a 1.0.0 · struct a::Thing · src/lib.rs:3" \-> "{i}"
+  (m, e1) = searched (&c) (&ask (&["x"]) (Some "c"))
+  assert! \-> e1 && m.contains "cargo fetch" \-> "{m}"
+  (n, e2) = itemed (&c) (&ask (&["x"]) (Some "zz"))
+  assert! \-> e2 && n == "no crate zz in /p/Cargo.lock" \-> "{n}"
