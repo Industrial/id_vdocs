@@ -1,5 +1,5 @@
 {
-  description = "id_vtemplate: the id_v* repository template";
+  description = "id_vdocs: Offline docs for exactly the versions in Cargo.lock, for agents: search and item over the local crate sources";
 
   # Consumers set `inputs.nixpkgs.follows`, so this pin only matters for
   # building the repository on its own. The flake takes nothing from devenv:
@@ -23,12 +23,12 @@
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
   in {
     packages = forAllSystems (pkgs: rec {
-      id_vtemplate = pkgs.callPackage ./nix/package.nix {};
-      default = id_vtemplate;
+      id_vdocs = pkgs.callPackage ./nix/package.nix {};
+      default = id_vdocs;
     });
 
     overlays.default = final: _prev: {
-      id_vtemplate = final.callPackage ./nix/package.nix {};
+      id_vdocs = final.callPackage ./nix/package.nix {};
     };
 
     # The package builds with its tests on (nix/package.nix: doCheck).
