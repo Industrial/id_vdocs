@@ -10,6 +10,7 @@ binary `vdocs`) and a flake (package, overlay, checks). It is part of a set of
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
+| `src/lock.vlt`, `extract.vlt`, `public.vlt`, `store.vlt`, `rank.vlt`, `answer.vlt`, `mcp.vlt` | Pure: Cargo.lock, source extraction (syn), public paths, the store file, ranking, answers, the MCP wire |
 | `src/ports.vlt` | The capabilities: every way the program touches the world |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |

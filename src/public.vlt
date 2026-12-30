@@ -1,0 +1,162 @@
+-- Where users reach an item (pure). An item is defined at a path that
+-- follows the files (`tokio::process::Command`, `id_effect::scheduling::
+-- schedule::Schedule`), but is often used at a shorter one that `pub use` and
+-- `pub mod` make (`id_effect::Schedule`). Each item gets the shortest path
+-- that a chain of public modules and re-exports reaches; an item no chain
+-- reaches keeps its defining path, marked as not shown.
+
+import std::collections::{BTreeMap, HashMap, HashSet}
+
+import crate::extract::{Doc, Facts}
+
+-- How deep a chain of re-exports is followed.
+pub const DEPTH : usize = 12
+
+data Graph
+  named  (HashMap String (Vec (String, String)))
+  globs  (HashMap String (Vec String))
+  public (HashSet String)
+
+graph_of : &Facts -> Graph
+graph_of f =
+  mut named  = HashMap::new () : HashMap String (Vec (String, String))
+  mut globs  = HashMap::new () : HashMap String (Vec String)
+  mut public = HashSet::new () : HashSet String
+  mut es = f.exports.iter ()
+  loop
+    Some e = es.next () else break
+    | e.name == "*" = (globs.entry (e.target.clone ())).or_default ().push (e.at.clone ())
+    | _             = (named.entry (e.target.clone ())).or_default ().push ((e.at.clone (), e.name.clone ()))
+  mut ds = f.items.iter ()
+  loop
+    Some d = ds.next () else break
+    public.insert (d.path.clone ())
+  mut ms = f.mods.iter ()
+  loop
+    Some m = ms.next () else break
+    public.insert (m.clone ())
+  Graph {
+    named,
+    globs,
+    public,
+  }
+
+-- The shorter of two paths: fewer segments, then the first in order.
+shorter : Option String -> String -> Option String
+shorter best p =
+  | &best is Some b =
+    nb = (b.matches "::").count ()
+    np = (p.matches "::").count ()
+    | np < nb || (np == nb && p < *b) = Some p
+    | _                               = best
+  | _ = Some p
+
+-- The shortest public path for the name `p`, if a chain reaches it. `named`
+-- says `p` is a public name in its module: an item or `pub mod` there, or a
+-- name a re-export put there.
+seen_as : &Graph -> &mut HashMap String String -> &str -> bool -> usize -> Option String
+seen_as g memo p named depth =
+  key = "{p}\t{named}"
+  | memo.get (&key) is Some known = Some (known.clone ())
+  | !(p.contains "::") = Some (p.to_string ())
+  | depth >= DEPTH = None
+  | _ =
+    found = reached g memo p named depth
+    | &found is Some s = memo.insert key (s.clone ())
+
+    found
+
+reached : &Graph -> &mut HashMap String String -> &str -> bool -> usize -> Option String
+reached g memo p named depth =
+  (parent, name) = (p.rsplit_once "::").unwrap_or (("", p))
+  mut best = None : Option String
+  | named =
+    | seen_as g memo parent (g.public.contains parent) (depth + 1) is Some m = best := shorter best "{m}::{name}"
+
+    | g.globs.get parent is Some ats =
+      mut it = ats.iter ()
+      loop
+        Some at = it.next () else break
+        | seen_as g memo (&"{at}::{name}") true (depth + 1) is Some a = best := shorter best a
+
+  | g.named.get p is Some uses =
+    mut it = uses.iter ()
+    loop
+      Some u = it.next () else break
+      | seen_as g memo (&"{u.0}::{u.1}") true (depth + 1) is Some a = best := shorter best a
+  best
+
+-- The crate's items at the paths users reach them, sorted, one per path and
+-- kind (the one with the longest doc, when cfg'd copies repeat an item).
+pub published : &Facts -> Vec Doc
+published f =
+  g = graph_of f
+  mut memo = HashMap::new () : HashMap String String
+  mut out = BTreeMap::new () : BTreeMap (String, String) Doc
+  mut it = f.items.iter ()
+  loop
+    Some d = it.next () else break
+    seen = seen_as (&g) (&mut memo) (&d.path) true 0
+    doc = Doc {
+      path = (seen.clone ()).unwrap_or (d.path.clone ()),
+      shown = seen.is_some (),
+      ...d.clone ()
+    }
+    key = (doc.path.clone (), doc.kind.clone ())
+    | (out.get (&key)).is_some_and (\old -> old.doc.len () >= doc.doc.len ()) = ()
+    | _ =
+      out.insert key doc
+      ()
+  out.into_values ().collect ()
+
+-- Every file's facts as one.
+pub merged : Vec Facts -> Facts
+merged all =
+  mut f = Facts::default ()
+  mut it = all.into_iter ()
+  loop
+    Some one = it.next () else break
+    f.items.extend one.items
+    f.exports.extend one.exports
+    f.mods.extend one.mods
+    f.failed := f.failed + one.failed
+  f
+
+@cfg test
+import crate::extract::facts_of
+
+@cfg test
+mark : &Doc -> String
+mark d =
+  | d.shown = d.path.clone ()
+  | _       = "{d.path} (internal)"
+
+@cfg test
+shown_paths : &[Doc] -> Vec String
+shown_paths ds = (ds.iter ().map mark).collect ()
+
+test "re-exports and public modules give the shortest path"
+  lib = facts_of "k" "k" "src/lib.rs" "pub mod process;\nmod scheduling;\npub use scheduling::*;\nmod hidden;\npub use hidden::Renamed as Nice;\n"
+  sch = facts_of "k" "k::scheduling" "src/scheduling/mod.rs" "mod schedule;\npub use schedule::*;\n"
+  one = facts_of "k" "k::scheduling::schedule" "src/scheduling/schedule.rs" "/// S.\npub struct Schedule;\nimpl Schedule {{ pub fn exponential() -> Self {{ Schedule }} }}\n"
+  pro = facts_of "k" "k::process" "src/process/mod.rs" "pub struct Command;\nimpl Command {{ pub fn kill_on_drop(&mut self) {{}} }}\n"
+  hid = facts_of "k" "k::hidden" "src/hidden.rs" "pub struct Renamed;\npub struct Lost;\n"
+  got = published (&merged ([lib, sch, one, pro, hid].to_vec ()))
+  want = ["k::Lost".to_string ()].to_vec ()
+  paths = shown_paths (&got)
+  assert! \-> paths.contains (&"k::Schedule".to_string ()) \-> "{paths:?}"
+  assert! \-> paths.contains (&"k::Schedule::exponential".to_string ()) \-> "{paths:?}"
+  assert! \-> paths.contains (&"k::process::Command::kill_on_drop".to_string ()) \-> "{paths:?}"
+  assert! \-> paths.contains (&"k::Nice".to_string ()) \-> "{paths:?}"
+  assert! \-> paths.contains (&"k::hidden::Lost (internal)".to_string ()) \-> "{paths:?}"
+  assert! \-> !(paths.contains (&want[0])) \-> "{paths:?}"
+
+test "cycles end, cfg'd copies keep the longer doc"
+  a = facts_of "k" "k::a" "src/a.rs" "pub use crate::b::*;\n/// long doc\npub fn f() {{}}\npub fn f() {{}}\n"
+  b = facts_of "k" "k::b" "src/b.rs" "pub use crate::a::*;\n"
+  got = published (&merged ([a, b].to_vec ()))
+  assert_eq! \-> got.len () \-> 1
+  assert_eq! \-> got[0].doc \-> "long doc"
+  assert! \-> !got[0].shown
+  assert_eq! \-> shorter (Some ("a::b".to_string ())) ("a::c".to_string ()) \-> Some ("a::b".to_string ())
+  assert_eq! \-> shorter (Some ("a::c".to_string ())) ("a::b".to_string ()) \-> Some ("a::b".to_string ())

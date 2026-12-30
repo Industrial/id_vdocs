@@ -1,0 +1,84 @@
+-- Cargo.lock, read without touching anything (pure): the packages that come
+-- from a registry, each at exactly the version the lock names. Path and git
+-- packages (the project itself, a checkout) have no registry source and are
+-- left out: their docs are the code in front of the agent.
+
+@derive Debug Clone PartialEq Eq PartialOrd Ord
+pub data Pkg
+  pub name    String
+  pub version String
+
+-- The value of `key = "value"`, if `line` is that key.
+value_of : &str -> &str -> Option String
+value_of line key =
+  rest = (line.strip_prefix key)?
+  after = ((rest.trim_start ()).strip_prefix '=')?
+  inner = after.trim ()
+  | inner.len () >= 2 && inner.starts_with '"' && inner.ends_with '"' = Some $ inner[1 .. inner.len () - 1].to_string ()
+  | _                                                                 = None
+
+-- One `[[package]]` block's name, version and whether its source is a registry.
+@derive Debug Clone Default
+data Block
+  name     String
+  version  String
+  registry bool
+
+finished : &Block -> Option Pkg
+finished b =
+  | b.registry && !b.name.is_empty () && !b.version.is_empty () = Some (Pkg {
+    name = b.name.clone (),
+    version = b.version.clone (),
+  })
+  | _                                                           = None
+
+-- The registry packages of a Cargo.lock, sorted, each once.
+pub packages : &str -> Vec Pkg
+packages text =
+  mut out = Vec::new () : Vec Pkg
+  mut cur = Block::default ()
+  mut it = text.lines ()
+  loop
+    Some raw = it.next () else break
+    line = raw.trim ()
+    | line == "[[package]]" =
+      | finished (&cur) is Some p = out.push p
+      cur := Block::default ()
+    | value_of line "name" is Some n = cur.name := n
+    | value_of line "version" is Some v = cur.version := v
+    | value_of line "source" is Some s = cur.registry := s.starts_with "registry+" || s.starts_with "sparse+"
+  | finished (&cur) is Some p = out.push p
+  out.sort ()
+  out.dedup ()
+  out
+
+-- The name a crate has in paths: `-` becomes `_`.
+pub ident_of : &str -> String
+ident_of name = name.replace '-' "_"
+
+-- Where a Cargo.lock for `cwd` may be: `cwd` and each directory above it, nearest first.
+pub candidates : &str -> Vec String
+candidates cwd =
+  mut out = Vec::new () : Vec String
+  mut dir = Some (std::path::Path::new cwd)
+  loop
+    Some d = dir else break
+    out.push $ (d.join "Cargo.lock").to_string_lossy ().to_string ()
+    dir := d.parent ()
+  out
+
+test "registry packages only, sorted and once"
+  text = "version = 4\n\n[[package]]\nname = \"zeta\"\nversion = \"1.2.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"x\"\n\n[[package]]\nname = \"me\"\nversion = \"0.1.0\"\ndependencies = [\n \"zeta\",\n]\n\n[[package]]\nname = \"alpha-beta\"\nversion = \"0.4.0\"\nsource = \"sparse+https://index.crates.io/\"\n\n[[package]]\nname = \"gitdep\"\nversion = \"0.1.0\"\nsource = \"git+https://example.org/x#abc\"\n"
+  got = packages text
+  assert_eq! \-> got.len () \-> 2
+  assert_eq! \-> got[0].name \-> "alpha-beta"
+  assert_eq! \-> got[1].version \-> "1.2.3"
+  assert_eq! \-> ident_of "alpha-beta" \-> "alpha_beta"
+
+test "a lock with nothing in it, and a malformed value"
+  assert! \-> (packages "").is_empty ()
+  assert! \-> (packages "[[package]]\nname = zeta\nversion = \"1\"\nsource = \"registry+x\"\n").is_empty ()
+
+test "candidates walk up to the root"
+  got = candidates "/a/b"
+  assert_eq! \-> got \-> ["/a/b/Cargo.lock".to_string (), ("/a/Cargo.lock".to_string ()), "/Cargo.lock".to_string ()].to_vec ()

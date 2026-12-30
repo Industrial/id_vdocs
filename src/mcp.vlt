@@ -1,0 +1,189 @@
+-- The MCP wire over stdio: JSON-RPC 2.0, one message per line (pure). A
+-- line is read into what to do with it; `initialize`, `ping` and
+-- `tools/list` are answered here, a `tools/call` is answered by the program
+-- once it has the docs. Notifications get no answer.
+--
+-- Tool results are plain text, the same text the command line prints.
+
+import serde_json::{Map, Value}
+
+import crate::cli::Ask
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+-- A request line longer than this is refused unread.
+pub const MAX_MESSAGE_BYTES : usize = 1048576
+
+pub const INSTRUCTIONS : &str = "vdocs answers Rust API questions from the docs of exactly the crate versions in the project's Cargo.lock, read offline from the crate sources. search {{query, crate?}} ranks items (path, signature, first doc line) under crate and version; item {{path}} shows one item whole: signature, docs with examples, file:line and members. Prefer these to web docs or context7: the version always matches the lock."
+
+-- What to do with one line.
+@derive Debug Clone PartialEq
+pub data Request
+  = Quiet
+  | Answer String
+  | Call Value String Value
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vdocs"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+prop : &str -> &str -> (String, Value)
+prop kind text = pair "x" $ object_of $ [pair "type" (Value::from kind), pair "description" $ Value::from text].to_vec ()
+
+named : &str -> (String, Value) -> (String, Value)
+named name p = (name.to_string (), p.1)
+
+tool : &str -> &str -> Vec (String, Value) -> Vec (&str) -> Value
+tool name text props required =
+  schema = object_of $ [pair "type" (Value::from "object"), pair "properties" (object_of props), pair "required" $ Value::Array ((required.iter ().map (\r -> Value::from (*r))).collect ())].to_vec ()
+  object_of $ [pair "name" (Value::from name), pair "description" (Value::from text), pair "inputSchema" schema].to_vec ()
+
+crate_prop : (String, Value)
+crate_prop = named "crate" $ prop "string" "Only this crate: a name, or name@version."
+
+lock_prop : (String, Value)
+lock_prop = named "lock" $ prop "string" "Another project's Cargo.lock, or its directory (default: the nearest above the working directory)."
+
+pub definitions : Vec Value
+definitions = [
+  tool "search" "Rank the public items of the locked crates for a query (names, words of the docs). Each hit: full path, signature, first doc line, under its crate and exact version." ([named "query" (prop "string" "Words or a path, e.g. `tokio process Command kill_on_drop`."), crate_prop (), named "limit" (prop "integer" "How many hits (default 8)."), lock_prop ()].to_vec ()) (["query"].to_vec ()),
+  tool "item" "One item whole, at the locked version: signature, full docs with examples, file:line, member names. A path, or its tail (`Command::kill_on_drop`)." ([named "path" (prop "string" "The item's path, e.g. `tokio::process::Command::kill_on_drop`."), crate_prop (), lock_prop ()].to_vec ()) (["path"].to_vec ()),
+  tool "index" "Index every locked crate now (search and item do it on first use) and report crates, items, size and time." ([lock_prop ()].to_vec ()) (Vec::new ())
+].to_vec ()
+
+str_arg : &Value -> &str -> Option String
+str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+word_key : &str -> &'static str
+word_key name =
+  | name == "item" = "path"
+  | _              = "query"
+
+-- A tool call's arguments as the command line's.
+pub ask_of : &str -> &Value -> Ask
+ask_of name args =
+  word = str_arg args (word_key name)
+  Ask {
+    words = (word.into_iter ()).collect (),
+    krate = str_arg args "crate",
+    limit = ((args.get "limit").and_then (\v -> v.as_u64 ())).and_then (\n -> (usize::try_from n).ok ()),
+    lock = str_arg args "lock",
+  }
+
+-- A missing argument, before any docs are loaded.
+pub missing_of : &str -> &Ask -> Option String
+missing_of name ask =
+  | name == "search" && ask.words.is_empty () = Some ("search needs a query".to_string ())
+  | name == "item" && ask.words.is_empty () = Some ("item needs a path".to_string ())
+  | name != "search" && name != "item" && name != "index" = Some "no tool named {name}"
+  | _ = None
+
+-- The reply to a call: text content, and whether it is an error.
+pub called : Value -> String -> bool -> String
+called id text error =
+  content = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from text].to_vec ()
+  reply id $ object_of $ [pair "content" (Value::Array $ [content].to_vec ()), pair "isError" $ Value::Bool error].to_vec ()
+
+answered : Value -> &str -> &Value -> Request
+answered id method params =
+  | method == "initialize" = Request::Answer (reply id $ initialized params)
+  | method == "ping"       = Request::Answer (reply id $ Value::Object $ Map::new ())
+  | method == "tools/list" = Request::Answer (reply id $ object_of $ [pair "tools" (Value::Array $ definitions ())].to_vec ())
+  | method == "tools/call" =
+    | str_arg params "name" is Some name =
+      empty = Value::Object $ Map::new ()
+      args  = ((params.get "arguments").unwrap_or (&empty)).clone ()
+      Request::Call id name args
+    | _ = Request::Answer (failure id (-32602) $ ("tools/call needs a name".to_string ()))
+  | _ = Request::Answer (failure id (-32601) "method not found: {method}")
+
+-- One incoming line to what to do with it.
+pub request_of : &str -> Request
+request_of line =
+  text = line.trim ()
+  | text.is_empty () = Request::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Request::Answer (failure Value::Null (-32600) $ ("message too large".to_string ()))
+  | _ =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e = Request::Answer (failure Value::Null (-32700) "parse error: {e}")
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | msg.get "id" is Some id =
+        | method.is_empty () = Request::Quiet
+        | _                  = answered (id.clone ()) (&method) params
+      | _ = Request::Quiet
+
+@cfg test
+parsed : &Request -> Value
+parsed r =
+  | r is Request::Answer text = (serde_json::from_str $ text.as_str ()).expect "json"
+  | _ = Value::Null
+
+test "initialize, ping and tools/list are answered; notifications are not"
+  init = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}")
+  assert_eq! \-> init["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> init["result"]["serverInfo"]["name"] \-> "vdocs"
+  list = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}")
+  tools = (list["result"]["tools"].as_array ().expect "tools").clone ()
+  assert_eq! \-> tools.len () \-> 3
+  assert_eq! \-> tools[0]["inputSchema"]["required"][0] \-> "query"
+  assert! \-> tools[1]["inputSchema"]["properties"]["crate"].is_object ()
+  pong = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}}")
+  assert_eq! \-> pong["result"] \-> Value::Object (Map::new ())
+  assert_eq! \-> request_of "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Request::Quiet
+  assert_eq! \-> request_of "{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{}}}}" \-> Request::Quiet
+  assert_eq! \-> request_of "  " \-> Request::Quiet
+
+test "tools/call becomes a call with its arguments"
+  r = request_of "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"Schedule exponential\",\"crate\":\"id_effect\",\"limit\":3}}}}}}"
+  | &r is Request::Call id name args =
+    assert_eq! \-> *id \-> Value::from 4
+    assert_eq! \-> name.as_str () \-> "search"
+    a = ask_of name args
+    assert_eq! \-> a.words \-> ["Schedule exponential".to_string ()].to_vec ()
+    assert_eq! \-> a.krate \-> Some ("id_effect".to_string ())
+    assert_eq! \-> a.limit \-> Some 3
+    assert_eq! \-> missing_of name (&a) \-> None
+  | _ = panic! \-> "not a call: {r:?}"
+  parsed_args = serde_json::from_str "{{\"path\":\"a::B\",\"lock\":\"/p\"}}" : Result Value serde_json::Error
+  item_args = parsed_args.expect "json"
+  item = ask_of "item" (&item_args)
+  assert_eq! \-> item.words \-> ["a::B".to_string ()].to_vec ()
+  assert_eq! \-> item.lock \-> Some ("/p".to_string ())
+  assert_eq! \-> missing_of "item" (&ask_of "item" (&Value::Null)) \-> Some ("item needs a path".to_string ())
+  assert_eq! \-> missing_of "search" (&ask_of "search" (&Value::Null)) \-> Some ("search needs a query".to_string ())
+  assert_eq! \-> missing_of "frob" (&ask_of "frob" (&Value::Null)) \-> Some ("no tool named frob".to_string ())
+  done = (serde_json::from_str $ (called (Value::from 5) ("hi".to_string ()) true).as_str ()).expect "json" : Value
+  assert_eq! \-> done["result"]["content"][0]["text"] \-> "hi"
+  assert_eq! \-> done["result"]["isError"] \-> true
+
+test "bad input: parse errors, unknown methods, a call without a name, too much"
+  e1 = parsed (&request_of "{{nope")
+  assert_eq! \-> e1["error"]["code"] \-> -32700
+  e2 = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}")
+  assert_eq! \-> e2["error"]["code"] \-> -32601
+  e3 = parsed (&request_of "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}")
+  assert_eq! \-> e3["error"]["code"] \-> -32602
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  e4 = parsed (&request_of (&big))
+  assert_eq! \-> e4["error"]["code"] \-> -32600

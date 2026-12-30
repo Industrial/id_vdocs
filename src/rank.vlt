@@ -1,0 +1,361 @@
+-- Questions over the docs of the locked crates (pure): `search` ranks items
+-- for a query, `item` shows one item whole. Every answer names the crate and
+-- the exact version it comes from, once per crate, and nothing else twice.
+
+import crate::extract::Doc
+import crate::store::Crate
+
+-- How many items `search` shows when the caller does not say.
+pub const LIMIT : usize = 8
+
+-- How much of a signature and a doc line a search row shows.
+pub const SIG_CHARS : usize = 160
+
+pub const DOC_CHARS : usize = 120
+
+-- How many items a name may match before `item` lists them instead.
+pub const SHOWN_WHOLE : usize = 3
+
+-- How many members an item lists.
+pub const MEMBERS : usize = 60
+
+-- A crate filter: a name (`-` and `_` alike), or `name@version`.
+pub wanted : Option (&str) -> &Crate -> bool
+wanted filter c =
+  | filter is Some f =
+    (name, version) = (f.split_once '@').unwrap_or ((f, ""))
+    same = name.replace '-' "_" == c.name.replace '-' "_"
+    same && (version.is_empty () || version == c.version)
+  | _ = true
+
+-- The words of a query, lower case; `a::b` counts as `a` and `b`.
+pub terms_of : &str -> Vec String
+terms_of query =
+  mut out = Vec::new () : Vec String
+  mut it = (query.split (\c : char -> c.is_whitespace () || c == ':' || c == ',' || c == '(' || c == ')')).filter (\w -> !w.is_empty ())
+  loop
+    Some w = it.next () else break
+    t = w.to_lowercase ()
+    | !(out.contains (&t)) = out.push t
+  out
+
+last_of : &str -> &str
+last_of path = ((path.rsplit "::").next ()).unwrap_or path
+
+-- What one term is worth against one item (0: it is not there).
+points : &str -> &str -> &[String] -> &str -> &str -> &str -> i64
+points krate path segs sig doc t =
+  last = segs[segs.len () - 1].as_str ()
+  | last == t                                = 30
+  | krate == t                               = 16
+  | last.starts_with t                       = 14
+  | segs.iter ().any (\s -> s == t)          = 12
+  | last.contains t                          = 8
+  | path.contains t                          = 6
+  | sig.contains t                           = 3
+  | doc.contains t                           = 1
+  | _                                        = 0
+
+-- An item's score for the terms: how many it matches first, then how well.
+-- None when too few match (all of them, or all but one of three or more).
+pub score : &str -> &Doc -> &[String] -> Option i64
+score krate d terms =
+  path = d.path.to_lowercase ()
+  segs = ((path.split "::").map (\s -> s.to_string ())).collect () : Vec String
+  sig  = d.sig.to_lowercase ()
+  doc  = (((d.doc.chars ()).take 2000).collect () : String).to_lowercase ()
+  kid  = krate.replace '-' "_"
+  mut hit = 0 : i64
+  mut sum = 0 : i64
+  mut it = terms.iter ()
+  loop
+    Some t = it.next () else break
+    p = points (&kid) (&path) (&segs) (&sig) (&doc) t
+    | p > 0 =
+      hit := hit + 1
+      sum := sum + p
+  n = (i64::try_from (terms.len ())).unwrap_or 0
+  enough = hit == n || (n >= 3 && hit >= n - 1)
+  | n == 0 || !enough = None
+  | _ =
+    hidden =
+      | d.shown = 0
+      | _       = 10
+    Some (hit * 100 + sum - hidden - (i64::try_from (segs.len ())).unwrap_or 0)
+
+-- A ranked hit: which crate, which item, its score.
+@derive Debug Clone PartialEq Eq
+pub data Hit
+  pub krate usize
+  pub doc   usize
+  pub score i64
+
+-- The items of the crates the filter keeps, best first.
+pub search : &[Crate] -> &str -> Option (&str) -> Vec Hit
+search crates query filter =
+  terms = terms_of query
+  mut hits = Vec::new () : Vec Hit
+  mut ci = 0 : usize
+  mut cs = crates.iter ()
+  loop
+    Some c = cs.next () else break
+    | wanted filter c =
+      mut di = 0 : usize
+      mut ds = c.docs.iter ()
+      loop
+        Some d = ds.next () else break
+        | score (&c.name) d (&terms) is Some s = hits.push (Hit {
+          krate = ci,
+          doc = di,
+          score = s,
+        })
+        di := di + 1
+    ci := ci + 1
+  hits.sort_by (\a b -> (b.score.cmp (&a.score)).then ((crates[a.krate].docs[a.doc].path.len ()).cmp (&crates[b.krate].docs[b.doc].path.len ())))
+  hits
+
+cut : &str -> usize -> String
+cut text n =
+  | text.chars ().count () <= n = text.to_string ()
+  | _                          =
+    kept = ((text.chars ()).take n).collect () : String
+    "{kept}…"
+
+-- Whitespace runs as one space.
+flat : &str -> String
+flat text = (text.split_whitespace ().collect () : Vec (&str)).join " "
+
+-- The keyword an item's signature names it with.
+keyword : &str -> &str
+keyword kind =
+  | kind == "fn" || kind == "method" = "fn"
+  | kind == "macro"                  = "macro_rules!"
+  | _                                = kind
+
+-- One line for an item: its signature with the full path in place of the
+-- name, the body of a type left out; fields and variants say what they are.
+pub headline : &Doc -> String
+headline d =
+  name = last_of (&d.path)
+  one  = flat (&d.sig)
+  bare = ((one.strip_prefix "pub ").unwrap_or (&one)).to_string ()
+  head =
+    | d.kind == "struct" || d.kind == "enum" || d.kind == "trait" || d.kind == "union" = ((((bare.split " {{").next ()).unwrap_or (&bare)).trim_end_matches ';').to_string ()
+    | _ = bare.clone ()
+  key = "{keyword (&d.kind)} {name}"
+  | d.kind == "field" || d.kind == "variant" = "{d.kind} {d.path}{(head.strip_prefix name).unwrap_or (&head)}"
+  | head.contains (&key) = head.replacen (&key) (&"{keyword (&d.kind)} {d.path}") 1
+  | _ = "{d.kind} {d.path}: {head}"
+
+-- The first line of a doc comment that says something.
+pub first_line : &str -> String
+first_line doc = ((((doc.lines ()).map (\l -> l.trim ())).find (\l -> !l.is_empty ())).unwrap_or "").to_string ()
+
+-- `search`'s answer: grouped by crate, each crate once with its version.
+pub rendered_search : &[Crate] -> &[Hit] -> &str -> usize -> String
+rendered_search crates hits query limit =
+  | hits.is_empty () = "no items match \"{query}\" in {crates.len ()} locked crates\n"
+  | _ =
+    shown = (hits.iter ().take limit).collect () : Vec (&Hit)
+    mut order = Vec::new () : Vec usize
+    mut it = shown.iter ()
+    loop
+      Some h = it.next () else break
+      | !(order.contains (&h.krate)) = order.push h.krate
+    mut out = String::new ()
+    | hits.len () > limit = out.push_str (&"{limit} of {hits.len ()} matches\n")
+    mut os = order.iter ()
+    loop
+      Some k = os.next () else break
+      c = &crates[*k]
+      out.push_str (&"{c.name} {c.version}\n")
+      mut hs = shown.iter ()
+      loop
+        Some h = hs.next () else break
+        | h.krate == *k =
+          d = &c.docs[h.doc]
+          line = first_line (&d.doc)
+          out.push_str (&"  {cut (&headline d) SIG_CHARS}")
+          | !line.is_empty () = out.push_str (&" — {cut (&line) DOC_CHARS}")
+
+          out.push '\n'
+    out
+
+-- The items a path names: the exact path first, else every item whose path
+-- ends with it (`Command::kill_on_drop`, `Schedule`).
+pub found : &[Crate] -> &str -> Option (&str) -> Vec (usize, usize)
+found crates path filter =
+  want = (path.trim ()).trim_start_matches "::"
+  tail = "::{want}"
+  mut exact = Vec::new () : Vec (usize, usize)
+  mut ends  = Vec::new () : Vec (usize, usize)
+  mut ci = 0 : usize
+  mut cs = crates.iter ()
+  loop
+    Some c = cs.next () else break
+    | wanted filter c =
+      mut di = 0 : usize
+      mut ds = c.docs.iter ()
+      loop
+        Some d = ds.next () else break
+        | d.path == want = exact.push ((ci, di))
+        | d.path.ends_with (&tail) = ends.push ((ci, di))
+        di := di + 1
+    ci := ci + 1
+  | exact.is_empty () = ends
+  | _ = exact
+
+-- The names of an item's members (methods, fields, variants), in order.
+members : &Crate -> &str -> Vec String
+members c path =
+  prefix = "{path}::"
+  ((c.docs.iter ().filter (\d -> (d.path.strip_prefix (&prefix)).is_some_and (\rest -> !(rest.contains "::")))).map (\d -> (last_of (&d.path)).to_string ())).collect ()
+
+whole : &Crate -> &Doc -> String
+whole c d =
+  mut out = "{c.name} {c.version} · {d.kind} {d.path} · {d.file}:{d.line}\n{d.sig}\n"
+  | !d.doc.is_empty () = out.push_str (&"\n{d.doc}\n")
+
+  ms = members c (&d.path)
+  | !ms.is_empty () =
+    more =
+      | ms.len () > MEMBERS = " … ({ms.len ()})"
+      | _                   = String::new ()
+    listed = ((ms.iter ().take MEMBERS).cloned ()).collect () : Vec String
+    out.push_str (&"\nmembers: {listed.join ", "}{more}\n")
+  out
+
+-- Many items with one name: the public types, functions and traits among
+-- them, when that leaves few enough to show whole.
+narrowed : &[Crate] -> Vec (usize, usize) -> Vec (usize, usize)
+narrowed crates got =
+  main = ((got.iter ()).filter (\g -> leading (&crates[g.0].docs[g.1]))).cloned ().collect () : Vec (usize, usize)
+  | got.len () > SHOWN_WHOLE && !main.is_empty () && main.len () <= SHOWN_WHOLE = main
+  | _ = got
+
+leading : &Doc -> bool
+leading d = d.shown && d.kind != "field" && d.kind != "variant" && d.kind != "method"
+
+-- `item`'s answer: the item whole (or each of a few), a list when the name
+-- is common, and the nearest search hits when nothing has that path.
+pub rendered_item : &[Crate] -> &str -> Option (&str) -> String
+rendered_item crates path filter =
+  got = narrowed crates (found crates path filter)
+  | got.is_empty () =
+    hits = search crates path filter
+    | hits.is_empty () = "no item {path} in {crates.len ()} locked crates\n"
+    | _ = "no item {path}; nearest:\n{rendered_search crates (&hits) path 5}"
+  | got.len () > SHOWN_WHOLE =
+    mut out = "{got.len ()} items end in {path}; ask for one by its path:\n"
+    mut it = (got.iter ()).take 20
+    loop
+      Some g = it.next () else break
+      c = &crates[g.0]
+      d = &c.docs[g.1]
+      out.push_str (&"  {d.kind} {d.path} ({c.name} {c.version})\n")
+    out
+  | _ =
+    parts = ((got.iter ()).map (\g -> whole (&crates[g.0]) (&crates[g.0].docs[g.1]))).collect () : Vec String
+    parts.join "\n"
+
+@cfg test
+doc : &str -> &str -> &str -> &str -> Doc
+doc path kind sig text = Doc {
+  path = path.to_string (),
+  kind = kind.to_string (),
+  sig = sig.to_string (),
+  doc = text.to_string (),
+  file = ("src/lib.rs".to_string ()),
+  line = 1,
+  shown = true,
+}
+
+@cfg test
+corpus : Vec Crate
+corpus =
+  effect = Crate {
+    name = ("id_effect".to_string ()),
+    version = ("0.13.0".to_string ()),
+    docs = [doc "id_effect::Schedule" "struct" "pub struct Schedule<Out, In> {{\n    x: u8,\n}}" "A recurrence policy.\n\nMore.", doc "id_effect::Schedule::exponential" "method" "pub fn exponential(base: Duration) -> Self" "Exponential backoff from `base`.", doc "id_effect::Schedule::spaced" "method" "pub fn spaced(d: Duration) -> Self" "", doc "id_effect::Effect" "struct" "pub struct Effect<A, E, R>" "The effect."].to_vec (),
+  }
+  tokio = Crate {
+    name = ("tokio".to_string ()),
+    version = ("1.54.1".to_string ()),
+    docs = [doc "tokio::process::Command" "struct" "pub struct Command" "This structure mimics the API of std::process::Command.", doc "tokio::process::Command::kill_on_drop" "method" "pub fn kill_on_drop(&mut self, kill_on_drop: bool) -> &mut Command" "Controls whether a `kill` operation should be invoked on a spawned child\nprocess when its corresponding `Child` handle is dropped.", doc "tokio::process::Command::new" "method" "pub fn new<S: AsRef<OsStr>>(program: S) -> Command" "Constructs a new Command.", doc "tokio::time::Instant" "struct" "pub struct Instant" "", doc "tokio::Kind::A" "variant" "A(u8)" "", doc "tokio::Conf::depth" "field" "depth: usize" "How deep."].to_vec (),
+  }
+  [effect, tokio].to_vec ()
+
+@cfg test
+corpus_of_many : Vec Crate
+corpus_of_many = [Crate {
+  name = "j".to_string (),
+  version = "1.0.0".to_string (),
+  docs = [doc "j::Value" "enum" "pub enum Value" "", doc "a::A::Value" "field" "Value: u8" "", doc "a::B::Value" "field" "Value: u8" "", doc "a::C::Value" "variant" "Value" "", doc "a::D::Value" "field" "Value: u8" "", doc "a::A::x" "field" "x: u8" "", doc "a::B::x" "field" "x: u8" "", doc "a::C::x" "field" "x: u8" "", doc "a::D::x" "field" "x: u8" "", doc "a::E::x" "field" "x: u8" ""].to_vec (),
+}].to_vec ()
+
+test "terms, filters and headlines"
+  assert_eq! \-> terms_of "tokio::process Command  command" \-> ["tokio".to_string (), ("process".to_string ()), "command".to_string ()].to_vec ()
+  c = corpus ()
+  assert! \-> wanted (Some "id-effect") (&c[0]) && wanted (Some "tokio@1.54.1") (&c[1]) && !(wanted (Some "tokio@1.0.0") (&c[1])) && wanted None (&c[1])
+  assert_eq! \-> headline (&c[1].docs[1]) \-> "fn tokio::process::Command::kill_on_drop(&mut self, kill_on_drop: bool) -> &mut Command"
+  assert_eq! \-> headline (&c[0].docs[0]) \-> "struct id_effect::Schedule<Out, In>"
+  assert_eq! \-> headline (&c[1].docs[4]) \-> "variant tokio::Kind::A(u8)"
+  assert_eq! \-> headline (&c[1].docs[5]) \-> "field tokio::Conf::depth: usize"
+  odd = doc "k::x" "const" "X" ""
+  assert_eq! \-> headline (&odd) \-> "const k::x: X"
+  assert_eq! \-> first_line "\n  \nfirst\nsecond" \-> "first"
+  assert_eq! \-> cut "abcdef" 3 \-> "abc…"
+
+test "search ranks the item a query names first, version in the answer"
+  c = corpus ()
+  hits = search (&c) "id_effect Schedule exponential" None
+  top = &c[hits[0].krate].docs[hits[0].doc]
+  assert_eq! \-> top.path \-> "id_effect::Schedule::exponential"
+  kill = search (&c) "tokio process Command kill_on_drop" None
+  assert_eq! \-> c[kill[0].krate].docs[kill[0].doc].path \-> "tokio::process::Command::kill_on_drop"
+  text = rendered_search (&c) (&kill) "q" 2
+  assert! \-> text.starts_with "2 of " \-> "{text}"
+  assert! \-> text.contains "tokio 1.54.1\n  fn tokio::process::Command::kill_on_drop(" \-> "{text}"
+  assert! \-> text.contains " — Controls whether" \-> "{text}"
+  assert! \-> (search (&c) "schedule" (Some "tokio")).is_empty ()
+  assert! \-> (search (&c) "" None).is_empty ()
+  none = search (&c) "zzz" None
+  assert_eq! \-> rendered_search (&c) (&none) "zzz" 8 \-> "no items match \"zzz\" in 2 locked crates\n"
+
+test "item: whole, by its tail, a list, or the nearest"
+  c = corpus ()
+  one = rendered_item (&c) "Command::kill_on_drop" None
+  assert! \-> one.starts_with "tokio 1.54.1 · method tokio::process::Command::kill_on_drop · src/lib.rs:1\npub fn kill_on_drop" \-> "{one}"
+  assert! \-> one.contains "handle is dropped." \-> "{one}"
+  sch = rendered_item (&c) "id_effect::Schedule" None
+  assert! \-> sch.contains "members: exponential, spaced\n" \-> "{sch}"
+  near = rendered_item (&c) "Schedule::exp" None
+  assert! \-> near.starts_with "no item Schedule::exp; nearest:\n" \-> "{near}"
+  many = corpus_of_many ()
+  one_type = rendered_item (&many) "Value" None
+  assert! \-> one_type.starts_with "j 1.0.0 · enum j::Value" \-> "{one_type}"
+  listed = rendered_item (&many) "x" None
+  assert! \-> listed.starts_with "5 items end in x; ask for one by its path:\n  field a::A::x (j 1.0.0)\n" \-> "{listed}"
+  nothing = rendered_item (&c) "zzz" None
+  assert_eq! \-> nothing \-> "no item zzz in 2 locked crates\n"
+
+test "points for each kind of match, macro headlines, long member lists"
+  segs = ["k".to_string (), "inner".to_string (), "thing_name".to_string ()].to_vec ()
+  at = \t -> points "k" "k::inner::thing_name" (&segs) "sig_word" "doc_word" t
+  assert_eq! \-> (at "thing_name", at "k", at "thing", at "inner", at "ing_na", at "r::th", at "sig_w", at "doc_w", at "zz") \-> (30, 16, 14, 12, 8, 6, 3, 1, 0)
+  m = doc "k::m" "macro" "macro_rules! m" ""
+  assert_eq! \-> headline (&m) \-> "macro_rules! k::m"
+  mut docs = [doc "k::Big" "struct" "pub struct Big" ""].to_vec ()
+  mut n = 0 : usize
+  loop
+    | n == 61 = break
+    | _ =
+      docs.push (doc (&"k::Big::m{n}") "method" "fn m()" "")
+      n := n + 1
+  big = [Crate {
+    name = "k".to_string (),
+    version = "1.0.0".to_string (),
+    docs,
+  }].to_vec ()
+  text = rendered_item (&big) "k::Big" None
+  assert! \-> text.contains "m59 … (61)\n" \-> "{text}"

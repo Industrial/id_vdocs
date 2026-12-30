@@ -1,42 +1,99 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vdocs [NAME]\n       vdocs --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+pub const USAGE : &str = "usage: vdocs search QUERY... [--crate NAME[@VERSION]] [--limit N] [--lock PATH]\n       vdocs item PATH [--crate NAME[@VERSION]] [--lock PATH]\n       vdocs index [--lock PATH]\n       vdocs mcp\n       vdocs --version | --help\n\n  Docs for exactly the crate versions in Cargo.lock (the nearest one above the\n  working directory, or --lock: a Cargo.lock or its directory), read from the\n  crate sources in $CARGO_HOME/registry/src and kept per crate@version in\n  $XDG_CACHE_HOME/vdocs. Nothing goes over the network.\n\n  search  ranked items: path, signature, first doc line, under crate and version\n  item    one item whole: signature, docs with examples, file:line, members\n  index   index every locked crate now and say what it took\n  mcp     the same as MCP tools (search, item, index) over stdio"
+
+-- What a question carries: the words (a query or a path), a crate filter,
+-- how many hits, which Cargo.lock.
+@derive Debug Clone PartialEq Eq Default
+pub data Ask
+  pub words (Vec String)
+  pub krate (Option String)
+  pub limit (Option usize)
+  pub lock  (Option String)
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Search Ask
+  | Item Ask
+  | Index Ask
+  | Mcp
   | Help
   | Version
+
+-- The flags and words after the subcommand.
+asked : &[String] -> Result Ask String
+asked rest =
+  mut ask = Ask::default ()
+  mut bad = None : Option String
+  mut it = rest.iter ()
+  loop
+    Some w = it.next () else break
+    | w == "--crate" || w == "--limit" || w == "--lock" =
+      | it.next () is Some v =
+        | w == "--crate" = ask.krate := Some (v.clone ())
+        | w == "--lock"  = ask.lock := Some (v.clone ())
+        | _              =
+          | v.parse () is Ok n = ask.limit := Some n
+          | _                  = bad := Some "--limit takes a number, not {v}"
+      | _ = bad := Some "{w} needs a value"
+    | w.starts_with "--" = bad := Some "no option named {w}"
+    | _ = ask.words.push (w.clone ())
+  | bad is Some why = Err why
+  | _ = Ok ask
 
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  rest  = &args[(args.len ()).min 1 .. args.len ()]
+  | first == "--help" || first == "-h" || first == "help" || first.is_empty () = Ok Command::Help
+  | first == "--version" = Ok Command::Version
+  | first == "mcp" =
+    | rest.is_empty () = Ok Command::Mcp
+    | _                = Err ("mcp takes no arguments".to_string ())
+  | first == "search" =
+    ask = (asked rest)?
+    | ask.words.is_empty () = Err ("search needs a QUERY".to_string ())
+    | _                     = Ok (Command::Search ask)
+  | first == "item" =
+    ask = (asked rest)?
+    | ask.words.len () != 1 = Err ("item needs one PATH".to_string ())
+    | _                     = Ok (Command::Item ask)
+  | first == "index" =
+    ask = (asked rest)?
+    | !ask.words.is_empty () = Err ("index takes no words, only --lock".to_string ())
+    | _                      = Ok (Command::Index ask)
+  | _ = Err "no command named {first}"
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
-
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
+test "the commands"
+  assert_eq! \-> parse_args (&[]) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+  assert_eq! \-> parse_args (&words (&["mcp"])) \-> Ok Command::Mcp
+  want = Ask {
+    words = words (&["tokio", "kill_on_drop"]),
+    krate = Some ("tokio".to_string ()),
+    limit = Some 3,
+    lock = Some ("x".to_string ()),
+  }
+  assert_eq! \-> parse_args (&words (&["search", "tokio", "--crate", "tokio", "kill_on_drop", "--limit", "3", "--lock", "x"])) \-> Ok (Command::Search want)
+  item = Ask {
+    words = words (&["a::B"]),
+    ...Ask::default ()
+  }
+  assert_eq! \-> parse_args (&words (&["item", "a::B"])) \-> Ok (Command::Item item)
+  assert_eq! \-> parse_args (&words (&["index"])) \-> Ok (Command::Index (Ask::default ()))
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  assert_eq! \-> parse_args (&words (&["mcp", "x"])) \-> Err ("mcp takes no arguments".to_string ())
+  assert_eq! \-> parse_args (&words (&["search"])) \-> Err ("search needs a QUERY".to_string ())
+  assert_eq! \-> parse_args (&words (&["item", "a", "b"])) \-> Err ("item needs one PATH".to_string ())
+  assert_eq! \-> parse_args (&words (&["index", "x"])) \-> Err ("index takes no words, only --lock".to_string ())
+  assert_eq! \-> parse_args (&words (&["search", "x", "--limit", "many"])) \-> Err ("--limit takes a number, not many".to_string ())
+  assert_eq! \-> parse_args (&words (&["search", "x", "--crate"])) \-> Err ("--crate needs a value".to_string ())
+  assert_eq! \-> parse_args (&words (&["search", "x", "--loud"])) \-> Err ("no option named --loud".to_string ())
+  assert_eq! \-> parse_args (&words (&["frob"])) \-> Err ("no command named frob".to_string ())
