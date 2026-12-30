@@ -1,16 +1,39 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: what it prints, its exit codes, and the MCP server on
+-- real stdin, over a scratch project and a scratch cargo registry.
 
-import std::process::{Command, Output}
+import std::io::Write
+import std::path::{Path, PathBuf}
+import std::process::{Command, Output, Stdio}
 
 const BIN : &str = env! \-> "CARGO_BIN_EXE_vdocs"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
+const LOCK : &str = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+
+-- A scratch directory with a project (its Cargo.lock) and a registry holding demo 1.0.0.
+scratch : &str -> PathBuf
+scratch tag =
+  dir = (std::env::temp_dir ()).join "vdocs-cli-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  src = dir.join "cargo/registry/src/idx/demo-1.0.0/src"
+  (std::fs::create_dir_all $ &src).expect "scratch"
+  (std::fs::create_dir_all $ dir.join "project").expect "scratch"
+  (std::fs::write (dir.join "project/Cargo.lock") LOCK).expect "lock"
+  (std::fs::write (src.join "lib.rs") "/// Spins.\npub fn spin(n: u32) -> u32 {{ n }}\n").expect "lib"
+  dir
+
+command : &Path -> &[&str] -> Command
+command dir args =
   mut c = Command::new BIN
   c.args args
-  (c.output ()).expect "the binary runs"
+  c.current_dir (dir.join "project")
+  c.env "CARGO_HOME" (dir.join "cargo")
+  c.env "VDOCS_CACHE" (dir.join "cache")
+  c
+
+run : &Path -> &[&str] -> Output
+run dir args = ((command dir args).output ()).expect "the binary runs"
 
 out : &Output -> String
 out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
@@ -18,21 +41,42 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
-
-test "--version says the crate's version"
-  v = run (&["--version"])
+test "--version and --help exit 0; a bad command line exits 2"
+  dir = scratch "flags"
+  v = run (&dir) (&["--version"])
   assert_eq! \-> v.status.code () \-> Some 0
   assert_eq! \-> out (&v) \-> format! \-> "vdocs {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  h = run (&dir) (&["--help"])
+  assert! \-> (out (&h)).starts_with "usage: vdocs search" \-> "{out (&h)}"
+  bad = run (&dir) (&["--loud"])
   assert_eq! \-> bad.status.code () \-> Some 2
-  assert_eq! \-> out (&bad) \-> ""
   assert! \-> (err (&bad)).contains "usage: vdocs" \-> "{err (&bad)}"
+
+test "index, search and item over the locked version, from the sources and then the cache"
+  dir = scratch "cmds"
+  first = run (&dir) (&["index"])
+  assert_eq! \-> first.status.code () \-> Some 0
+  assert! \-> (out (&first)).contains "1 locked crates, 1 indexed now" \-> "{out (&first)}"
+  assert! \-> (dir.join "cache/demo@1.0.0.tsv").exists ()
+  found = run (&dir) (&["search", "spin"])
+  assert_eq! \-> out (&found) \-> "demo 1.0.0\n  fn demo::spin(n: u32) -> u32 — Spins.\n"
+  item = run (&dir) (&["item", "demo::spin"])
+  assert! \-> (out (&item)).starts_with "demo 1.0.0 · fn demo::spin · src/lib.rs:2\n" \-> "{out (&item)}"
+  none = run (&dir) (&["search", "x", "--lock", "/nonexistent-vdocs"])
+  assert_eq! \-> none.status.code () \-> Some 1
+  assert_eq! \-> err (&none) \-> "vdocs: no Cargo.lock at /nonexistent-vdocs/Cargo.lock\n"
+
+test "the MCP server answers requests on stdin until it closes"
+  dir = scratch "mcp"
+  mut c = command (&dir) (&["mcp"])
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  mut child = (c.spawn ()).expect "spawns"
+  mut stdin = (child.stdin.take ()).expect "stdin"
+  line = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"spin\"}}}}}}\n"
+  (stdin.write_all (line.as_bytes ())).expect "writes"
+  drop stdin
+  done = (child.wait_with_output ()).expect "exits"
+  assert_eq! \-> done.status.code () \-> Some 0
+  text = out (&done)
+  assert! \-> text.contains "fn demo::spin(n: u32) -> u32" && text.contains "\"isError\":false" \-> "{text}"
