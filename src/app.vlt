@@ -16,7 +16,7 @@ import id_effect::{Concurrency, Effect, Need, Never, Schedule, for_each_par, nee
 
 import serde_json::Value
 
-import crate::answer::{Corpus, How, Loaded, corpus_of, itemed, reported, searched}
+import crate::answer::{Corpus, How, Loaded, corpus_of, itemed, names_bulk, reported, searched}
 import crate::cli::{Ask, Command, USAGE, parse_args}
 import crate::extract::{Facts, facts_of, module_of}
 import crate::lock::{Pkg, candidates, ident_of, packages}
@@ -62,7 +62,7 @@ write_file path text =
   f : Need Files = need ()
   f.flat_map (move \d -> (d.inner.write path text).any_env ())
 
-walk_dir : String -> Effect (Vec String) Never AppEnv
+walk_dir : String -> Effect (Vec (String, u64)) Never AppEnv
 walk_dir dir =
   f : Need Files = need ()
   f.flat_map (move \d -> (d.inner.walk dir).any_env ())
@@ -109,17 +109,43 @@ found_lock paths = (for_each_par paths (\p -> (read_file (p.clone ())).map (move
 
 -- Loading one crate.
 
-missing : Pkg -> Loaded
-missing p = Loaded {
+-- Crates with more source than this (generated bindings: windows,
+-- linux-raw-sys) are left out of the docs unless a question names them with
+-- a crate filter; they are then indexed and kept in a file of their own.
+pub const BULK_BYTES : u64 = 6291456
+
+-- What loading needs besides the crate: the cache directory, the registry
+-- source roots, and the crate filter of the question.
+@derive Clone
+data Job
+  cache  String
+  roots  (Arc (Vec String))
+  filter (Option String)
+
+-- Whether the question names this crate (so a bulk crate is wanted).
+named : &Job -> &Pkg -> bool
+named job p = (job.filter.as_ref ()).is_some_and (\f -> (((f.split '@').next ()).unwrap_or "").replace '-' "_" == p.name.replace '-' "_")
+
+store_of : &Job -> &Pkg -> String
+store_of job p =
+  base = file_of (&job.cache) p
+  | named job p = "{(base.strip_suffix ".tsv").unwrap_or (&base)}.bulk.tsv"
+  | _           = base
+
+empty_as : Pkg -> How -> Loaded
+empty_as p how = Loaded {
   krate = Crate {
     name = p.name,
     version = p.version,
     docs = Vec::new (),
   },
-  how = How::Missing,
+  how,
   bytes = 0,
   failed = 0,
 }
+
+-- A crate directory and the files under its src/, with sizes.
+type Listing = (String, Vec (String, u64))
 
 -- One source file of a crate: where it is, where it sits in the crate, its module.
 @derive Debug Clone
@@ -134,16 +160,16 @@ data Read
   here String
   text (Option String)
 
-sources : &str -> &str -> &[String] -> Vec Src
+sources : &str -> &str -> &[(String, u64)] -> Vec Src
 sources krate dir files =
   prefix = "{dir}/"
   mut out = Vec::new () : Vec Src
   mut it = files.iter ()
   loop
     Some f = it.next () else break
-    rel = ((f.strip_prefix (&prefix)).unwrap_or f).to_string ()
+    rel = ((f.0.strip_prefix (&prefix)).unwrap_or (&f.0)).to_string ()
     | module_of krate (&rel) is Some here = out.push (Src {
-      path = f.clone (),
+      path = f.0.clone (),
       rel,
       here,
     })
@@ -158,8 +184,8 @@ facts_for krate r =
     f
 
 -- The crate from what its files hold, written to the cache.
-indexed : String -> Pkg -> Vec Read -> Effect Loaded Never AppEnv
-indexed cache pkg reads =
+indexed : Job -> Pkg -> Vec Read -> Effect Loaded Never AppEnv
+indexed job pkg reads =
   krate = ident_of (&pkg.name)
   all   = merged ((reads.iter ().map (\r -> facts_for (&krate) r)).collect ())
   docs  = published (&all)
@@ -171,7 +197,7 @@ indexed cache pkg reads =
   text   = encoded (&c)
   bytes  = text.len ()
   failed = all.failed
-  (write_file (file_of (&cache) (&pkg)) text).map (move \_ -> Loaded {
+  (write_file (store_of (&job) (&pkg)) text).map (move \_ -> Loaded {
     krate = c,
     how = How::Indexed,
     bytes,
@@ -185,24 +211,31 @@ read_src s = (read_file s.path).map (move \text -> Read {
   text,
 })
 
-from_files : String -> Pkg -> Option (String, Vec String) -> Effect Loaded Never AppEnv
-from_files cache pkg found =
-  | found is Some listed =
-    srcs = sources (&ident_of (&pkg.name)) (&listed.0) (&listed.1)
-    (for_each_par srcs read_src Concurrency::Sequential).flat_map (move \reads -> indexed cache pkg reads)
-  | _ = succeed (missing pkg)
+-- The source a crate has, if any, and whether it is bulk.
+pub sized : Option (&Listing) -> Option u64
+sized found = found.map (\f -> (f.1.iter ().map (\e -> e.1)).sum ())
 
-listed_dir : String -> Effect (String, Vec String) Never AppEnv
+from_files : Job -> Pkg -> Option Listing -> Effect Loaded Never AppEnv
+from_files job pkg found =
+  size = sized (found.as_ref ())
+  | found is Some listed =
+    | size.unwrap_or 0 > BULK_BYTES && !(named (&job) (&pkg)) = succeed (empty_as pkg How::Bulk)
+    | _ =
+      srcs = sources (&ident_of (&pkg.name)) (&listed.0) (&listed.1)
+      (for_each_par srcs read_src Concurrency::Sequential).flat_map (move \reads -> indexed job pkg reads)
+  | _ = succeed (empty_as pkg How::Missing)
+
+listed_dir : String -> Effect Listing Never AppEnv
 listed_dir dir = (walk_dir "{dir}/src").map (move \files -> (dir, files))
 
 -- A crate's sources: `name-version` under one of the registry roots.
-from_source : String -> Arc (Vec String) -> Pkg -> Effect Loaded Never AppEnv
-from_source cache roots pkg =
-  dirs = ((roots.iter ()).map (\r -> "{r}/{pkg.name}-{pkg.version}")).collect () : Vec String
-  (for_each_par dirs listed_dir Concurrency::Sequential).flat_map (move \all -> from_files cache pkg ((all.into_iter ()).find (\x -> !x.1.is_empty ())))
+from_source : Job -> Pkg -> Effect Loaded Never AppEnv
+from_source job pkg =
+  dirs = ((job.roots.iter ()).map (\r -> "{r}/{pkg.name}-{pkg.version}")).collect () : Vec String
+  (for_each_par dirs listed_dir Concurrency::Sequential).flat_map (move \all -> from_files job pkg ((all.into_iter ()).find (\x -> !x.1.is_empty ())))
 
-after_cache : String -> Arc (Vec String) -> Pkg -> Option String -> Effect Loaded Never AppEnv
-after_cache cache roots pkg stored =
+after_cache : Job -> Pkg -> Option String -> Effect Loaded Never AppEnv
+after_cache job pkg stored =
   hit = (stored.as_ref ()).and_then (\t -> decoded (&pkg) t)
   | hit is Some krate = succeed (Loaded {
     krate,
@@ -210,28 +243,30 @@ after_cache cache roots pkg stored =
     bytes = (stored.map (\t -> t.len ())).unwrap_or 0,
     failed = 0,
   })
-  | _ = from_source cache roots pkg
+  | _ = from_source job pkg
 
 -- One crate: from the cache, else from its sources.
-crate_loaded : String -> Arc (Vec String) -> Pkg -> Effect Loaded Never AppEnv
-crate_loaded cache roots pkg = (read_file (file_of (&cache) (&pkg))).flat_map (move \stored -> after_cache cache roots pkg stored)
+crate_loaded : Job -> Pkg -> Effect Loaded Never AppEnv
+crate_loaded job pkg = (read_file (store_of (&job) (&pkg))).flat_map (move \stored -> after_cache job pkg stored)
 
 -- The docs of a Cargo.lock.
 
 finished : String -> u64 -> Vec Loaded -> Effect (Result Corpus String) Never AppEnv
 finished lock start all = now ().map (move \end -> Ok (corpus_of lock all (end.saturating_sub start)))
 
-with_roots : String -> String -> u64 -> Vec Pkg -> Vec String -> Effect (Result Corpus String) Never AppEnv
-with_roots cache lock start pkgs roots =
-  shared = Arc::new roots
-  (for_each_par pkgs (move \p -> crate_loaded (cache.clone ()) (shared.clone ()) p) Concurrency::Sequential).flat_map (move \all -> finished lock start all)
+with_roots : Job -> String -> u64 -> Vec Pkg -> Effect (Result Corpus String) Never AppEnv
+with_roots job lock start pkgs = (for_each_par pkgs (move \p -> crate_loaded (job.clone ()) p) Concurrency::Sequential).flat_map (move \all -> finished lock start all)
 
-with_lock : Settings -> String -> u64 -> Option (String, String) -> Effect (Result Corpus String) Never AppEnv
-with_lock s nowhere start lock =
+with_lock : Settings -> Option String -> String -> u64 -> Option (String, String) -> Effect (Result Corpus String) Never AppEnv
+with_lock s filter nowhere start lock =
   | lock is Some found =
     pkgs  = packages (&found.1)
     cache = s.cache.clone ()
-    (dirs_in "{s.cargo_home}/registry/src").flat_map (move \roots -> with_roots cache found.0 start pkgs roots)
+    (dirs_in "{s.cargo_home}/registry/src").flat_map (move \roots -> with_roots (Job {
+      cache,
+      roots = Arc::new roots,
+      filter,
+    }) found.0 start pkgs)
   | _ = succeed (Err nowhere)
 
 pub corpus_for : Settings -> Ask -> Effect (Result Corpus String) Never AppEnv
@@ -240,7 +275,8 @@ corpus_for s ask =
   nowhere =
     | ask.lock.is_some () = "no Cargo.lock at {paths.join ", "}"
     | _                   = "no Cargo.lock at or above {s.cwd}"
-  now ().flat_map (move \start -> (found_lock paths).flat_map (move \lock -> with_lock s nowhere start lock))
+  filter = ask.krate.clone ()
+  now ().flat_map (move \start -> (found_lock paths).flat_map (move \lock -> with_lock s filter nowhere start lock))
 
 -- A tool's answer over the docs: the text, and whether it is an error.
 pub answer_of : &str -> &Ask -> &Corpus -> &str -> (String, bool)
@@ -286,10 +322,10 @@ program s args =
 
 type Held = Arc (Mutex (Option (Option String, Arc Corpus)))
 
-kept : &Held -> &Option String -> Option (Arc Corpus)
-kept held lock =
+kept : &Held -> &Ask -> Option (Arc Corpus)
+kept held ask =
   slot = held.lock ().unwrap_or_else PoisonError::into_inner
-  ((slot.as_ref ()).filter (\h -> h.0 == *lock)).map (\h -> Arc::clone (&h.1))
+  ((slot.as_ref ()).filter (\h -> h.0 == ask.lock && !(names_bulk (&h.1) (&ask.krate)))).map (\h -> Arc::clone (&h.1))
 
 keep : Held -> Option String -> Arc Corpus -> ()
 keep held lock c =
@@ -319,7 +355,7 @@ tool_call s held id tool args =
   ask   = ask_of (&tool) (&args)
   cache = s.cache.clone ()
   | missing_of (&tool) (&ask) is Some why = replied $ called id why true
-  | kept (&held) (&ask.lock) is Some c = over id tool ask cache c
+  | kept (&held) (&ask) is Some c = over id tool ask cache c
   | _ = (corpus_for ((*s).clone ()) (ask.clone ())).flat_map (move \r -> loaded_reply held id tool ask cache r)
 
 handled : Arc Settings -> Held -> Option String -> Effect bool Never AppEnv
@@ -405,6 +441,13 @@ under files dir =
   (((files.lock ().unwrap_or_else PoisonError::into_inner).keys ()).filter (\k -> k.starts_with (&prefix))).cloned ().collect ()
 
 @cfg test
+sized_under : &Tree -> &str -> Vec (String, u64)
+sized_under files dir =
+  keys = under files dir
+  all  = files.lock ().unwrap_or_else PoisonError::into_inner
+  ((keys.into_iter ()).map (\k -> (k.clone (), (all.get (&k)).map_or 0 (\t -> (u64::try_from (t.len ())).unwrap_or 0)))).collect ()
+
+@cfg test
 subdirs : &Tree -> &str -> Vec String
 subdirs files dir =
   prefix = "{dir}/"
@@ -429,10 +472,10 @@ instance Disk MemDisk
   write it path text =
     files = Arc::clone $ &it.files
     sync $ move \-> put (&files) path text
-  walk : &Self -> String -> Effect (Vec String) Never
+  walk : &Self -> String -> Effect (Vec (String, u64)) Never
   walk it dir =
     files = Arc::clone $ &it.files
-    sync $ move \-> under (&files) (&dir)
+    sync $ move \-> sized_under (&files) (&dir)
   dirs : &Self -> String -> Effect (Vec String) Never
   dirs it dir =
     files = Arc::clone $ &it.files
@@ -485,7 +528,7 @@ settings = Settings {
 const LIB : &str = "//! Demo.\n\n/// A thing that does things.\n///\n/// ```\n/// let t = demo::Thing::new();\n/// ```\npub struct Thing;\n\nimpl Thing {{\n    /// Makes one.\n    pub fn new() -> Self {{ Thing }}\n}}\n\npub mod inner;\npub use inner::*;\n"
 
 @cfg test
-const LOCK : &str = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gone\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p\"\nversion = \"0.1.0\"\n"
+const LOCK : &str = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gone\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"huge\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p\"\nversion = \"0.1.0\"\n"
 
 -- A disk with a project at /p (its lock), demo 1.0.0 in the registry, and a
 -- broken file in it; `gone` is locked but has no source.
@@ -498,6 +541,7 @@ disk =
   put (&files) ("/cargo/registry/src/idx/demo-1.0.0/src/inner.rs".to_string ()) ("/// Inner fn.\npub fn helper(x: u8) -> u8 {{ x }}\n".to_string ())
   put (&files) ("/cargo/registry/src/idx/demo-1.0.0/src/broken.rs".to_string ()) ("pub fn (".to_string ())
   put (&files) ("/cargo/registry/src/idx/demo-1.0.0/build.rs".to_string ()) ("fn main() {{}}".to_string ())
+  put (&files) ("/cargo/registry/src/idx/huge-1.0.0/src/lib.rs".to_string ()) ("/// Big.\npub fn big() {{}}\n{"//".repeat 3200000}")
   files
 
 @cfg test
@@ -543,7 +587,8 @@ test "index reads the sources once, then the cache"
   files = disk ()
   first = ran_on (&files) (&["index"]) (&[])
   assert_eq! \-> first.code \-> Some 0
-  assert! \-> first.out.starts_with "/p/Cargo.lock: 2 locked crates, 1 indexed now, 0 from the cache, 1 without source; 3 items, " \-> "{first.out}"
+  assert! \-> first.out.starts_with "/p/Cargo.lock: 3 locked crates, 1 indexed now, 0 from the cache, 1 without source; 3 items, " \-> "{first.out}"
+  assert! \-> first.out.contains "left out as bulk (over 6 MB of source; name one with crate to use it): huge 1.0.0\n" \-> "{first.out}"
   assert! \-> first.out.contains "1 files syn could not parse" && first.out.contains "brings them): gone 2.0.0" && first.out.contains "; 1.5s\n" \-> "{first.out}"
   stored = ((files.lock ().unwrap_or_else PoisonError::into_inner).get "/cache/vdocs/demo@1.0.0.tsv").cloned ()
   assert! \-> stored.is_some_and (\t -> t.contains "demo::helper")
@@ -560,6 +605,10 @@ test "search and item from the command line"
   assert! \-> whole.out.contains "let t = demo::Thing::new();" && whole.out.contains "members: new" \-> "{whole.out}"
   helper = ran_on (&files) (&["item", "helper", "--lock", "/p"]) (&[])
   assert! \-> helper.out.contains "fn demo::helper · src/inner.rs:2" \-> "{helper.out}"
+  big = ran_on (&files) (&["search", "big", "--crate", "huge"]) (&[])
+  assert! \-> big.out.starts_with "huge 1.0.0\n  fn huge::big() — Big." \-> "{big.out}"
+  stored = (files.lock ().unwrap_or_else PoisonError::into_inner).contains_key "/cache/vdocs/huge@1.0.0.bulk.tsv"
+  assert! \-> stored
   gone = ran_on (&files) (&["search", "x", "--crate", "gone"]) (&[])
   assert_eq! \-> gone.code \-> Some 1
   assert! \-> gone.err.contains "cargo fetch" \-> "{gone.err}"
@@ -581,14 +630,15 @@ test "no lock, a bad command line, help and version"
 
 test "the MCP server answers a session, loading the docs once"
   files = disk ()
-  session = ["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}", "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"Thing\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{\"path\":\"demo::helper\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{\"lock\":\"/nowhere\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{}}}}}}"]
+  session = ["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}", "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"Thing\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{\"path\":\"demo::helper\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"item\",\"arguments\":{{}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{\"lock\":\"/nowhere\"}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"index\",\"arguments\":{{}}}}}}", "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"big\",\"crate\":\"huge\"}}}}}}"]
   r = ran_on (&files) (&["mcp"]) (&session)
   assert_eq! \-> r.code \-> Some 0
   lines = (r.out.lines ().map (\l -> (serde_json::from_str l).expect "json")).collect () : Vec Value
-  assert_eq! \-> lines.len () \-> 6
+  assert_eq! \-> lines.len () \-> 7
   assert_eq! \-> lines[0]["result"]["serverInfo"]["name"] \-> "vdocs"
   assert! \-> (lines[1]["result"]["content"][0]["text"].as_str ().unwrap_or "").starts_with "demo 1.0.0\n  struct demo::Thing" \-> "{lines[1]}"
   assert! \-> (lines[2]["result"]["content"][0]["text"].as_str ().unwrap_or "").contains "fn demo::helper" \-> "{lines[2]}"
   assert_eq! \-> lines[3]["result"]["isError"] \-> true
   assert_eq! \-> lines[4]["result"]["content"][0]["text"] \-> "no Cargo.lock at /nowhere/Cargo.lock"
   assert! \-> (lines[5]["result"]["content"][0]["text"].as_str ().unwrap_or "").contains "1 indexed now" \-> "{lines[5]}"
+  assert! \-> (lines[6]["result"]["content"][0]["text"].as_str ().unwrap_or "").contains "fn huge::big()" \-> "{lines[6]}"

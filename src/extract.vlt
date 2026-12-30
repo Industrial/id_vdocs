@@ -439,6 +439,9 @@ test "modules, re-exports, item macros read through, unparsable files"
   assert_eq! \-> paths (&f) \-> ["fn k::m::c::f".to_string (), "fn k::m::g".to_string ()].to_vec ()
   got = (f.exports.iter ().map (\e -> "{e.at} {e.target} {e.name}")).collect () : Vec String
   assert_eq! \-> got \-> strs (&["k::m k::m::b::Thing Thing", "k::m k::m::b *", "k::m k::x::y::Z W", "k::m k::x x", "k::m k::up::Up Up", "k::m k::q::Q Q"])
+  odd = facts_of "k" "k" "src/lib.rs" "#[doc = include_str!(\"x.md\")]\n#[doc(alias = \"ff\")]\npub fn f() {{}}\npub trait Tr {{}}\nimpl dyn Tr {{ pub fn g() {{}} }}\n"
+  assert_eq! \-> paths (&odd) \-> strs (&["fn k::f", "trait k::Tr"])
+  assert_eq! \-> odd.items[0].doc \-> ""
   bad = facts_of "k" "k" "src/lib.rs" "pub fn ("
   assert_eq! \-> bad.failed \-> 1
   assert! \-> bad.items.is_empty ()

@@ -19,12 +19,12 @@ pub class Exiting
   exit : &Self -> u8 -> Effect () Never
 
 -- Files: read one (None when it cannot be read), write one (its directory made
--- first; false when that failed), every file under a directory (full paths,
--- sorted; none when it is missing), the directories in a directory.
+-- first; false when that failed), every file under a directory with its size
+-- (full paths, sorted; none when it is missing), the directories in a directory.
 pub class Disk
   read  : &Self -> String -> Effect (Option String) Never
   write : &Self -> String -> String -> Effect bool Never
-  walk  : &Self -> String -> Effect (Vec String) Never
+  walk  : &Self -> String -> Effect (Vec (String, u64)) Never
   dirs  : &Self -> String -> Effect (Vec String) Never
 
 -- Lines in: the next one, None at the end.

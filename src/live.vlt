@@ -67,10 +67,10 @@ write_text path text =
   part = "{path}.{std::process::id ()}.part"
   (std::fs::write (&part) text).is_ok () && (std::fs::rename (&part) path).is_ok ()
 
--- Every file under `dir`, depth first, sorted; symbolic links are not followed.
-files_under : &str -> Vec String
+-- Every file under `dir` with its size, sorted; symbolic links are not followed.
+files_under : &str -> Vec (String, u64)
 files_under dir =
-  mut out   = Vec::new () : Vec String
+  mut out   = Vec::new () : Vec (String, u64)
   mut stack = [dir.to_string ()].to_vec ()
   loop
     Some d = stack.pop () else break
@@ -81,15 +81,21 @@ files_under dir =
     loop
       Some e = it.next () else break
       | e.1 = stack.push e.0
-      | _   = out.push e.0
+      | _   = out.push ((e.0, e.2))
   out.sort ()
   out
 
--- A directory's entries: path, and whether it is a directory (not a link to one).
-entries : &str -> Vec (String, bool)
+-- A directory's entries: path, whether it is a directory (not a link to one), size.
+entries : &str -> Vec (String, bool, u64)
 entries dir =
-  | std::fs::read_dir dir is Ok rd = ((rd.flatten ()).map (\e -> (e.path ().to_string_lossy ().into_owned (), (e.file_type ()).is_ok_and (\t -> t.is_dir ())))).collect ()
+  | std::fs::read_dir dir is Ok rd = ((rd.flatten ()).map entry_of).collect ()
   | _ = Vec::new ()
+
+entry_of : std::fs::DirEntry -> (String, bool, u64)
+entry_of e =
+  kind = e.file_type ()
+  size = ((e.metadata ()).map (\m -> m.len ())).unwrap_or 0
+  (e.path ().to_string_lossy ().into_owned (), kind.is_ok_and (\t -> t.is_dir ()), size)
 
 dirs_of : &str -> Vec String
 dirs_of dir =
@@ -102,7 +108,7 @@ instance Disk LiveDisk
   read it path = sync $ move \-> read_text (&path)
   write : &Self -> String -> String -> Effect bool Never
   write it path text = sync $ move \-> write_text (&path) (&text)
-  walk : &Self -> String -> Effect (Vec String) Never
+  walk : &Self -> String -> Effect (Vec (String, u64)) Never
   walk it dir = sync $ move \-> files_under (&dir)
   dirs : &Self -> String -> Effect (Vec String) Never
   dirs it dir = sync $ move \-> dirs_of (&dir)
@@ -207,13 +213,14 @@ test "the live capabilities print, keep the status, read and write files, tell t
   wrote = (LiveDisk.write "{root}/a/b/x.rs" ("pub fn x() {{}}".to_string ())).block_on ()
   assert! \-> matches!(wrote, id_effect::Exit::Success(true))
   (LiveDisk.write "{root}/a/y.rs" ("y".to_string ())).block_on ()
-  (std::fs::write (dir.join "z.bin") ([255, 120].to_vec ())).ok ()
+  bytes = [u8::MAX, 120]
+  (std::fs::write (dir.join "z.bin") bytes).ok ()
   read = (LiveDisk.read "{root}/z.bin").block_on ()
   assert! \-> matches!(read, id_effect::Exit::Success(Some(ref t)) if t.ends_with('x'))
   gone = (LiveDisk.read "{root}/none").block_on ()
   assert! \-> matches!(gone, id_effect::Exit::Success(None))
-  walked = files_under (&root)
-  assert_eq! \-> walked \-> ["{root}/a/b/x.rs", "{root}/a/y.rs", "{root}/z.bin"].to_vec ()
+  walked = ((files_under (&root)).into_iter ().map (\e -> "{e.0} {e.1}")).collect () : Vec String
+  assert_eq! \-> walked \-> ["{root}/a/b/x.rs 13", "{root}/a/y.rs 1", "{root}/z.bin 2"].to_vec ()
   listed = (LiveDisk.walk (root.clone ())).block_on ()
   assert! \-> matches!(listed, id_effect::Exit::Success(ref v) if v.len() == 3)
   subs = (LiveDisk.dirs (root.clone ())).block_on ()

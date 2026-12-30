@@ -12,6 +12,7 @@ pub data How
   = Cached
   | Indexed
   | Missing
+  | Bulk
 
 @derive Debug Clone PartialEq Eq
 pub data Loaded
@@ -25,6 +26,7 @@ pub data Corpus
   pub lock    String
   pub crates  (Vec Crate)
   pub missing (Vec String)
+  pub bulk    (Vec String)
   pub indexed usize
   pub cached  usize
   pub bytes   usize
@@ -37,6 +39,7 @@ corpus_of lock all millis =
     lock,
     crates = Vec::new (),
     missing = Vec::new (),
+    bulk = Vec::new (),
     indexed = 0,
     cached = 0,
     bytes = 0,
@@ -49,6 +52,7 @@ corpus_of lock all millis =
     c.bytes := c.bytes + l.bytes
     c.failed := c.failed + l.failed
     | l.how == How::Missing = c.missing.push "{l.krate.name} {l.krate.version}"
+    | l.how == How::Bulk    = c.bulk.push "{l.krate.name} {l.krate.version}"
     | l.how == How::Indexed =
       c.indexed := c.indexed + 1
       c.crates.push l.krate
@@ -66,6 +70,15 @@ unknown c ask =
     | c.missing.iter ().any (\m -> m.starts_with (&"{name} ")) = Some "{f} is locked but its source is not in the registry; run `cargo fetch` in the project"
     | _ = Some "no crate {f} in {c.lock}"
   | _ = None
+
+-- Whether the crate filter names a crate left out as bulk (so the docs
+-- must be loaded again, with it).
+pub names_bulk : &Corpus -> &Option String -> bool
+names_bulk c krate =
+  | krate is Some f =
+    name = (((f.split '@').next ()).unwrap_or "").replace '-' "_"
+    c.bulk.iter ().any (\b -> (((b.split ' ').next ()).unwrap_or "").replace '-' "_" == name)
+  | _ = false
 
 -- `search`: the answer, and whether it is an error.
 pub searched : &Corpus -> &Ask -> (String, bool)
@@ -95,13 +108,17 @@ seconds ms = "{ms / 1000}.{(ms % 1000) / 100}s"
 pub reported : &Corpus -> &str -> String
 reported c cache =
   items = (c.crates.iter ().map (\k -> k.docs.len ())).sum () : usize
-  total = c.crates.len () + c.missing.len ()
+  total = c.crates.len () + c.missing.len () + c.bulk.len ()
   mut out = "{c.lock}: {total} locked crates, {c.indexed} indexed now, {c.cached} from the cache, {c.missing.len ()} without source; {items} items, {mb c.bytes} in {cache}; {seconds c.millis}\n"
   | c.failed > 0 = out.push_str (&"{c.failed} files syn could not parse were skipped\n")
 
   | !c.missing.is_empty () =
     shown = ((c.missing.iter ().take 10).cloned ()).collect () : Vec String
     out.push_str (&"without source (cargo fetch brings them): {shown.join ", "}\n")
+
+  | !c.bulk.is_empty () =
+    big = ((c.bulk.iter ().take 10).cloned ()).collect () : Vec String
+    out.push_str (&"left out as bulk (over 6 MB of source; name one with crate to use it): {big.join ", "}\n")
   out
 
 @cfg test
@@ -138,11 +155,12 @@ ask words krate = Ask {
 }
 
 test "a corpus counts what each crate cost"
-  c = corpus_of ("/p/Cargo.lock".to_string ()) ([loaded "a" How::Indexed, loaded "b" How::Cached, loaded "c" How::Missing].to_vec ()) 2345
-  assert_eq! \-> (c.indexed, c.cached, c.missing.len (), c.crates.len (), c.failed) \-> (1, 1, 1, 2, 3)
+  c = corpus_of ("/p/Cargo.lock".to_string ()) ([loaded "a" How::Indexed, loaded "b" How::Cached, loaded "c" How::Missing, loaded "d" How::Bulk].to_vec ()) 2345
+  assert_eq! \-> (c.indexed, c.cached, c.missing.len (), c.crates.len (), c.failed, c.bulk.len ()) \-> (1, 1, 1, 2, 4, 1)
+  assert! \-> names_bulk (&c) (&Some ("d@1.0.0".to_string ())) && !(names_bulk (&c) (&Some ("a".to_string ()))) && !(names_bulk (&c) (&None))
   text = reported (&c) "/cache"
-  assert! \-> text.starts_with "/p/Cargo.lock: 3 locked crates, 1 indexed now, 1 from the cache, 1 without source; 2 items, 6.0 MB in /cache; 2.3s\n" \-> "{text}"
-  assert! \-> text.contains "3 files syn could not parse" && text.contains "cargo fetch brings them): c 1.0.0" \-> "{text}"
+  assert! \-> text.starts_with "/p/Cargo.lock: 4 locked crates, 1 indexed now, 1 from the cache, 1 without source; 2 items, 8.0 MB in /cache; 2.3s\n" \-> "{text}"
+  assert! \-> text.contains "4 files syn could not parse" && text.contains "name one with crate to use it): d 1.0.0" && text.contains "cargo fetch brings them): c 1.0.0" \-> "{text}"
 
 test "search and item answer, a crate filter that keeps nothing says why"
   c = corpus_of ("/p/Cargo.lock".to_string ()) ([loaded "a" How::Indexed, loaded "c" How::Missing].to_vec ()) 1

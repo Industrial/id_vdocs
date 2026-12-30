@@ -225,11 +225,22 @@ whole c d =
     out.push_str (&"\nmembers: {listed.join ", "}{more}\n")
   out
 
+-- Many items with one name: the public types, functions and traits among
+-- them, when that leaves few enough to show whole.
+narrowed : &[Crate] -> Vec (usize, usize) -> Vec (usize, usize)
+narrowed crates got =
+  main = ((got.iter ()).filter (\g -> leading (&crates[g.0].docs[g.1]))).cloned ().collect () : Vec (usize, usize)
+  | got.len () > SHOWN_WHOLE && !main.is_empty () && main.len () <= SHOWN_WHOLE = main
+  | _ = got
+
+leading : &Doc -> bool
+leading d = d.shown && d.kind != "field" && d.kind != "variant" && d.kind != "method"
+
 -- `item`'s answer: the item whole (or each of a few), a list when the name
 -- is common, and the nearest search hits when nothing has that path.
 pub rendered_item : &[Crate] -> &str -> Option (&str) -> String
 rendered_item crates path filter =
-  got = found crates path filter
+  got = narrowed crates (found crates path filter)
   | got.is_empty () =
     hits = search crates path filter
     | hits.is_empty () = "no item {path} in {crates.len ()} locked crates\n"
@@ -274,6 +285,14 @@ corpus =
   }
   [effect, tokio].to_vec ()
 
+@cfg test
+corpus_of_many : Vec Crate
+corpus_of_many = [Crate {
+  name = "j".to_string (),
+  version = "1.0.0".to_string (),
+  docs = [doc "j::Value" "enum" "pub enum Value" "", doc "a::A::Value" "field" "Value: u8" "", doc "a::B::Value" "field" "Value: u8" "", doc "a::C::Value" "variant" "Value" "", doc "a::D::Value" "field" "Value: u8" "", doc "a::A::x" "field" "x: u8" "", doc "a::B::x" "field" "x: u8" "", doc "a::C::x" "field" "x: u8" "", doc "a::D::x" "field" "x: u8" "", doc "a::E::x" "field" "x: u8" ""].to_vec (),
+}].to_vec ()
+
 test "terms, filters and headlines"
   assert_eq! \-> terms_of "tokio::process Command  command" \-> ["tokio".to_string (), ("process".to_string ()), "command".to_string ()].to_vec ()
   c = corpus ()
@@ -312,5 +331,31 @@ test "item: whole, by its tail, a list, or the nearest"
   assert! \-> sch.contains "members: exponential, spaced\n" \-> "{sch}"
   near = rendered_item (&c) "Schedule::exp" None
   assert! \-> near.starts_with "no item Schedule::exp; nearest:\n" \-> "{near}"
+  many = corpus_of_many ()
+  one_type = rendered_item (&many) "Value" None
+  assert! \-> one_type.starts_with "j 1.0.0 · enum j::Value" \-> "{one_type}"
+  listed = rendered_item (&many) "x" None
+  assert! \-> listed.starts_with "5 items end in x; ask for one by its path:\n  field a::A::x (j 1.0.0)\n" \-> "{listed}"
   nothing = rendered_item (&c) "zzz" None
   assert_eq! \-> nothing \-> "no item zzz in 2 locked crates\n"
+
+test "points for each kind of match, macro headlines, long member lists"
+  segs = ["k".to_string (), "inner".to_string (), "thing_name".to_string ()].to_vec ()
+  at = \t -> points "k" "k::inner::thing_name" (&segs) "sig_word" "doc_word" t
+  assert_eq! \-> (at "thing_name", at "k", at "thing", at "inner", at "ing_na", at "r::th", at "sig_w", at "doc_w", at "zz") \-> (30, 16, 14, 12, 8, 6, 3, 1, 0)
+  m = doc "k::m" "macro" "macro_rules! m" ""
+  assert_eq! \-> headline (&m) \-> "macro_rules! k::m"
+  mut docs = [doc "k::Big" "struct" "pub struct Big" ""].to_vec ()
+  mut n = 0 : usize
+  loop
+    | n == 61 = break
+    | _ =
+      docs.push (doc (&"k::Big::m{n}") "method" "fn m()" "")
+      n := n + 1
+  big = [Crate {
+    name = "k".to_string (),
+    version = "1.0.0".to_string (),
+    docs,
+  }].to_vec ()
+  text = rendered_item (&big) "k::Big" None
+  assert! \-> text.contains "m59 … (61)\n" \-> "{text}"

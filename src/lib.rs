@@ -10,7 +10,11 @@
 
 // Lints on the shape of Voltaic's emitted Rust, not on decisions in the source.
 #![allow(
+    clippy::assign_op_pattern,
     clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::field_reassign_with_default,
+    clippy::too_many_arguments,
     clippy::collapsible_else_if,
     clippy::needless_borrow,
     clippy::needless_borrows_for_generic_args,
@@ -31,4 +35,6 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, lock, extract, public, store, rank, answer, mcp, app, live);
+voltaic!(
+    cli, ports, lock, extract, public, store, rank, answer, mcp, app, live
+);
