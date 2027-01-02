@@ -10,13 +10,8 @@ import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
--- Where text goes.
-pub class Printer
-  print : &Self -> String -> Effect () Never
-
--- The status the program exits with.
-pub class Exiting
-  exit : &Self -> u8 -> Effect () Never
+-- The kernel (stdout, stderr, the exit status, stdin) is id_vprogram's.
+pub import id_vprogram::ports::{Exit, Exiting, Lines, Printer, Stderr, Stdin, Stdout}
 
 -- Files: read one (None when it cannot be read), write one (its directory made
 -- first; false when that failed), every file under a directory with its size
@@ -27,33 +22,13 @@ pub class Disk
   walk  : &Self -> String -> Effect (Vec (String, u64)) Never
   dirs  : &Self -> String -> Effect (Vec String) Never
 
--- Lines in: the next one, None at the end.
-pub class Lines
-  next : &Self -> Effect (Option String) Never
-
 -- Milliseconds on a clock that only moves forward.
 pub class Clock
   millis : &Self -> Effect u64 Never
 
 @derive Clone
-pub newtype Stdout = Stdout
-  pub inner (Arc (dyn Printer + Send + Sync))
-
-@derive Clone
-pub newtype Stderr = Stderr
-  pub inner (Arc (dyn Printer + Send + Sync))
-
-@derive Clone
-pub newtype Exit = Exit
-  pub inner (Arc (dyn Exiting + Send + Sync))
-
-@derive Clone
 pub newtype Files = Files
   pub inner (Arc (dyn Disk + Send + Sync))
-
-@derive Clone
-pub newtype Stdin = Stdin
-  pub inner (Arc (dyn Lines + Send + Sync))
 
 @derive Clone
 pub newtype Timer = Timer

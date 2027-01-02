@@ -7,49 +7,17 @@
 -- real machine (a scratch directory); the program is tested on in-memory
 -- capabilities in `app.vlt`.
 
-import std::io::{BufRead, Write}
 import std::process::ExitCode
 import std::sync::Arc
-import std::sync::atomic::{AtomicU8, Ordering}
 import std::time::Instant
 
-import id_effect::{Effect, Layer, Never, sync}
+import id_effect::{Effect, Never, sync}
+import id_vprogram::atomic::{Atomic, Mode, write_atomic_with}
+import id_vprogram::live::{start_with, stderr, stdin, stdout}
+import id_vprogram::xdg::{Base, Vars, dir_for}
 
 import crate::app::{Settings, program}
-import crate::ports::{AppEnv, Clock, Disk, Exit, Exiting, Files, Lines, Printer, Stderr, Stdin, Stdout, Timer, env}
-
--- A program that dies (a panic) never sets a status: it exits with this.
-pub const DIED : u8 = 101
-
--- Written whole; a closed pipe is not worth a panic.
-data StdoutPrinter = StdoutPrinter
-
-instance Printer StdoutPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stdout ().lock ()) text
-
-data StderrPrinter = StderrPrinter
-
-instance Printer StderrPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stderr ().lock ()) text
-
-written : given <W: Write> W -> String -> ()
-written sink text =
-  mut sink = sink
-  (sink.write_all (text.as_bytes ())).ok ()
-  (sink.flush ()).ok ()
-  ()
-
--- The status, kept for `start` to return.
-data LiveExit
-  code (Arc AtomicU8)
-
-instance Exiting LiveExit
-  exit : &Self -> u8 -> Effect () Never
-  exit it code =
-    kept = Arc::clone $ &it.code
-    sync $ move \-> kept.store code Ordering::SeqCst
+import crate::ports::{AppEnv, Clock, Disk, Exit, Files, Timer, env}
 
 -- The file system.
 data LiveDisk = LiveDisk
@@ -58,14 +26,13 @@ data LiveDisk = LiveDisk
 read_text : &str -> Option String
 read_text path = ((std::fs::read path).ok ()).map (\b -> (String::from_utf8_lossy (&b)).into_owned ())
 
--- Written to a temporary name first and renamed, so a reader never sees half a file.
+-- Written atomically (id_vprogram: a temporary file beside it, fsynced,
+-- renamed, the directory fsynced), its missing directories made first.
 write_text : &str -> &str -> bool
-write_text path text =
-  target = std::path::Path::new path
-  | target.parent () is Some dir = (std::fs::create_dir_all dir).ok ()
-
-  part = "{path}.{std::process::id ()}.part"
-  (std::fs::write (&part) text).is_ok () && (std::fs::rename (&part) path).is_ok ()
+write_text path text = (write_atomic_with (&(Atomic {
+  mode = Mode::Umask,
+  parents = Some 0o777,
+})) (std::path::Path::new path) (text.as_bytes ())).is_ok ()
 
 -- Every file under `dir` with its size, sorted; symbolic links are not followed.
 files_under : &str -> Vec (String, u64)
@@ -113,21 +80,6 @@ instance Disk LiveDisk
   dirs : &Self -> String -> Effect (Vec String) Never
   dirs it dir = sync $ move \-> dirs_of (&dir)
 
--- Stdin, a line at a time; None at the end or on an error.
-data LiveLines = LiveLines
-
-read_one : Option String
-read_one =
-  mut line = String::new ()
-  | std::io::stdin ().lock ().read_line (&mut line) is Ok n =
-    | n == 0 = None
-    | _      = Some line
-  | _ = None
-
-instance Lines LiveLines
-  next : &Self -> Effect (Option String) Never
-  next it = sync $ move \-> read_one ()
-
 -- Milliseconds since the program started.
 data LiveClock
   since Instant
@@ -138,21 +90,11 @@ instance Clock LiveClock
     since = it.since
     sync $ move \-> (u64::try_from (since.elapsed ().as_millis ())).unwrap_or (u64::MAX)
 
--- The live environment, its status kept in `code`.
-pub layer : Arc AtomicU8 -> Layer AppEnv Never
-layer code = Layer::succeed $ env (Stdout {
-  inner = Arc::new StdoutPrinter,
-}) (Stderr {
-  inner = Arc::new StderrPrinter,
-}) (Exit {
-  inner = Arc::new (LiveExit {
-    code,
-  }),
-}) (Files {
+-- The live environment, around the live exit status `exit`.
+live_env : Exit -> AppEnv
+live_env exit = env (stdout ()) (stderr ()) exit (Files {
   inner = Arc::new LiveDisk,
-}) (Stdin {
-  inner = Arc::new LiveLines,
-}) (Timer {
+}) (stdin ()) (Timer {
   inner = Arc::new (LiveClock {
     since = Instant::now (),
   }),
@@ -162,14 +104,19 @@ var : &str -> Option String
 var key = ((std::env::var key).ok ()).filter (\v -> !v.is_empty ())
 
 -- The settings from the environment: CARGO_HOME (else ~/.cargo), and the
--- cache in VDOCS_CACHE, else $XDG_CACHE_HOME/vdocs, else ~/.cache/vdocs.
+-- cache in VDOCS_CACHE, else $XDG_CACHE_HOME/vdocs (when absolute, as the XDG
+-- spec has it), else ~/.cache/vdocs.
 pub settings_of : Option String -> Option String -> Option String -> Option String -> String -> Settings
 settings_of home cargo xdg own cwd =
-  h = home.unwrap_or_default ()
+  h = home.clone ().unwrap_or_default ()
+  v = Vars {
+    home,
+    cache_home = xdg,
+    ...Vars::default ()
+  }
   cache =
     | own is Some c = c
-    | xdg is Some x = "{x}/vdocs"
-    | _             = "{h}/.cache/vdocs"
+    | _             = ((dir_for (&v) Base::Cache "vdocs").map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or ("{h}/.cache/vdocs")
   Settings {
     cwd,
     cargo_home = cargo.unwrap_or ("{h}/.cargo"),
@@ -179,12 +126,9 @@ settings_of home cargo xdg own cwd =
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
-  code = Arc::new $ AtomicU8::new DIED
-  args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  cwd  = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (".".to_string ())
-  s    = settings_of (var "HOME") (var "CARGO_HOME") (var "XDG_CACHE_HOME") (var "VDOCS_CACHE") cwd
-  _ran = ((program s (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
-  ExitCode::from $ code.load Ordering::SeqCst
+  cwd = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (".".to_string ())
+  s   = settings_of (var "HOME") (var "CARGO_HOME") (var "XDG_CACHE_HOME") (var "VDOCS_CACHE") cwd
+  start_with live_env (move \args -> program s args)
 
 test "settings: CARGO_HOME and the cache, with their defaults"
   d = settings_of (Some ("/h".to_string ())) None None None ("/w".to_string ())
@@ -195,18 +139,11 @@ test "settings: CARGO_HOME and the cache, with their defaults"
   o = settings_of None None (Some ("/x".to_string ())) (Some ("/o".to_string ())) ("/w".to_string ())
   assert_eq! \-> o.cache \-> "/o"
 
-test "the live capabilities print, keep the status, read and write files, tell the time"
-  out = (StdoutPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(out, id_effect::Exit::Success(()))
-  err = (StderrPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(err, id_effect::Exit::Success(()))
-  code = Arc::new $ AtomicU8::new DIED
-  kept = LiveExit {
-    code = Arc::clone $ &code,
-  }
-  set = (kept.exit 3).block_on ()
-  assert! \-> matches!(set, id_effect::Exit::Success(()))
-  assert_eq! \-> code.load Ordering::SeqCst \-> 3
+test "settings: a relative XDG_CACHE_HOME is ignored, as the XDG spec says"
+  r = settings_of (Some ("/h".to_string ())) None (Some ("rel".to_string ())) None ("/w".to_string ())
+  assert_eq! \-> r.cache \-> "/h/.cache/vdocs"
+
+test "the live capabilities read and write files, tell the time"
   dir = (std::env::temp_dir ()).join "vdocs-live-{std::process::id ()}"
   (std::fs::remove_dir_all $ &dir).ok ()
   root = dir.to_string_lossy ().into_owned ()
