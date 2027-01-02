@@ -14,6 +14,7 @@ import std::sync::{Arc, Mutex, PoisonError}
 
 import id_effect::{Concurrency, Effect, Need, Never, Schedule, for_each_par, need, succeed, sync}
 
+import id_vprogram::ports::{exit_with, next_line, say, warn}
 import serde_json::Value
 
 import crate::answer::{Corpus, How, Loaded, corpus_of, itemed, names_bulk, reported, searched}
@@ -21,7 +22,7 @@ import crate::cli::{Ask, Command, USAGE, parse_args}
 import crate::extract::{Facts, facts_of, module_of}
 import crate::lock::{Pkg, candidates, ident_of, packages}
 import crate::mcp::{Request, ask_of, called, missing_of, request_of}
-import crate::ports::{AppEnv, Exit, Files, Stderr, Stdin, Stdout, Timer}
+import crate::ports::{AppEnv, Files, Timer}
 import crate::public::{merged, published}
 import crate::store::{Crate, decoded, encoded, file_of}
 
@@ -36,21 +37,6 @@ pub data Settings
   pub cache      String
 
 -- The effects, one per capability method.
-
-say : String -> Effect () Never AppEnv
-say text =
-  out : Need Stdout = need ()
-  out.flat_map (move \o -> (o.inner.print text).any_env ())
-
-warn : String -> Effect () Never AppEnv
-warn text =
-  err : Need Stderr = need ()
-  err.flat_map (move \e -> (e.inner.print text).any_env ())
-
-exit_with : u8 -> Effect () Never AppEnv
-exit_with code =
-  exit : Need Exit = need ()
-  exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
 read_file : String -> Effect (Option String) Never AppEnv
 read_file path =
@@ -71,11 +57,6 @@ dirs_in : String -> Effect (Vec String) Never AppEnv
 dirs_in dir =
   f : Need Files = need ()
   f.flat_map (move \d -> (d.inner.dirs dir).any_env ())
-
-next_line : Effect (Option String) Never AppEnv
-next_line =
-  i : Need Stdin = need ()
-  i.flat_map (move \s -> (s.inner.next ()).any_env ())
 
 now : Effect u64 Never AppEnv
 now =
@@ -389,7 +370,7 @@ import std::sync::atomic::{AtomicU64, Ordering}
 import id_effect::{Layer, run_test}
 
 @cfg test
-import crate::ports::{Clock, Disk, Exiting, Lines, Printer, env}
+import crate::ports::{Clock, Disk, Exit, Exiting, Lines, Printer, Stderr, Stdin, Stdout, env}
 
 @cfg test
 data Recorder
