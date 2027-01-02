@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+### Fixes and other changes
+
+- refactor: the program edge from id_vprogram 0.1.0 (#19) (83cd5a7)
+
 ## 0.1.5
 
 ### Fixes and other changes
