@@ -364,7 +364,7 @@ checksum = "64de50b4b3284b5c0c327e9bfa839fe2b28bfc3bf6a009814f2b6378c91620fc"
 
 [[package]]
 name = "id_vdocs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "id_effect",
  "id_vprogram",
